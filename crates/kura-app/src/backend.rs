@@ -89,6 +89,15 @@ pub enum Command {
     CopyPassword {
         id: String,
     },
+    /// Answer an item's master-password reprompt.
+    VerifyReprompt {
+        id: String,
+        password: Zeroizing<String>,
+    },
+    /// Drop the answer for one item when its detail is closed.
+    ForgetReprompt {
+        id: String,
+    },
 }
 
 pub enum Event {
@@ -145,7 +154,19 @@ pub enum Event {
         err: CoreError,
     },
     /// A password for the list's copy button.
-    PasswordCopied(Result<Zeroizing<String>, CoreError>),
+    PasswordCopied {
+        id: String,
+        result: Result<Zeroizing<String>, CoreError>,
+    },
+    /// The master password answered an item's reprompt.
+    RepromptVerified {
+        id: String,
+    },
+    /// The reprompt answer was wrong or could not be checked.
+    RepromptFailed {
+        id: String,
+        err: CoreError,
+    },
     /// The login worked but the saved login could not be written. The next
     /// start needs the full sign-in again.
     SessionNotSaved,
@@ -1056,7 +1077,10 @@ async fn handle(
             else {
                 let err = CoreError::Internal("copy a password without an open vault");
                 log_failure("copy the password", &err);
-                let _ = events.send(Event::PasswordCopied(Err(err)));
+                let _ = events.send(Event::PasswordCopied {
+                    id,
+                    result: Err(err),
+                });
                 return;
             };
             let result = tokio::select! {
@@ -1064,11 +1088,52 @@ async fn handle(
                 result = current.vault.password(&id) => result,
             };
             if let Err(err) = &result
-                && !matches!(err, CoreError::NoPassword)
+                && !matches!(
+                    err,
+                    CoreError::NoPassword
+                        | CoreError::RepromptRequired
+                        | CoreError::PasswordNotViewable
+                )
             {
                 log_failure("copy the password", err);
             }
-            let _ = events.send(Event::PasswordCopied(result));
+            let _ = events.send(Event::PasswordCopied { id, result });
+        }
+
+        Command::VerifyReprompt { id, password } => {
+            let Some(current) = session
+                .as_ref()
+                .filter(|current| current.vault.is_unlocked())
+            else {
+                let err = CoreError::Internal("verify a reprompt without an open vault");
+                log_failure("verify the reprompt", &err);
+                let _ = events.send(Event::RepromptFailed { id, err });
+                return;
+            };
+            let result = tokio::select! {
+                _ = cancel.notified() => return,
+                result = current.vault.verify_reprompt(&id, &password) => result,
+            };
+            match result {
+                Ok(()) => {
+                    let _ = events.send(Event::RepromptVerified { id });
+                }
+                Err(err) => {
+                    if err != CoreError::InvalidMasterPassword {
+                        log_failure("verify the reprompt", &err);
+                    }
+                    let _ = events.send(Event::RepromptFailed { id, err });
+                }
+            }
+        }
+
+        Command::ForgetReprompt { id } => {
+            if let Some(current) = session
+                .as_ref()
+                .filter(|current| current.vault.is_unlocked())
+            {
+                current.vault.forget_reprompt(&id);
+            }
         }
     }
 }

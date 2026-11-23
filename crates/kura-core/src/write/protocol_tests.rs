@@ -55,6 +55,7 @@ fn draft(name: &str) -> LoginDraft {
         folder_id: None,
         favorite: false,
         fields: vec![LoginFieldDraft::new(LoginFieldKind::Text)],
+        secrets_viewable: true,
     }
 }
 

@@ -153,6 +153,8 @@ fn login(id: &str, name: &str, favorite: bool) -> VaultItem {
         kind: ItemKind::Login,
         favorite,
         folder_id: None,
+        can_copy_password: true,
+        reprompt: false,
     }
 }
 
@@ -166,6 +168,13 @@ fn snapshot() -> VaultSnapshot {
     }
 }
 
+fn snapshot_ids(ids: &[&str]) -> VaultSnapshot {
+    VaultSnapshot {
+        items: ids.iter().map(|id| login(id, id, false)).collect(),
+        ..VaultSnapshot::default()
+    }
+}
+
 fn detail(id: &str, totp: Option<TotpCode>) -> VaultItemDetail {
     VaultItemDetail {
         id: id.to_string(),
@@ -173,6 +182,7 @@ fn detail(id: &str, totp: Option<TotpCode>) -> VaultItemDetail {
         kind: ItemKind::Login,
         can_edit: true,
         can_delete: true,
+        view_password: true,
         favorite: false,
         folder_id: None,
         username: Some("ada".to_string()),
@@ -212,6 +222,7 @@ fn editor_data(id: &str, revision: &str) -> LoginEditor {
                 LoginFieldDraft::new(LoginFieldKind::Text),
                 LoginFieldDraft::new(LoginFieldKind::Boolean),
             ],
+            secrets_viewable: true,
         },
     }
 }
@@ -524,6 +535,7 @@ fn ctrl_l_returns_to_the_login_screen_and_drops_the_vault(cx: &mut TestAppContex
 fn a_long_memo_grows_instead_of_scrolling_at_a_fixed_height(cx: &mut TestAppContext) {
     let _serial = crate::test_lock::serial();
     let (window, root) = open(cx, settings(), true);
+    send(cx, &root, Event::Snapshot(Arc::new(snapshot_ids(&["a"]))));
     cx.update_window(window, |_, window, cx| {
         root.update(cx, |root, cx| root.open_item("a".to_string(), window, cx));
     })
@@ -546,6 +558,7 @@ fn a_long_memo_grows_instead_of_scrolling_at_a_fixed_height(cx: &mut TestAppCont
 fn a_long_default_value_wraps_instead_of_being_cut(cx: &mut TestAppContext) {
     let _serial = crate::test_lock::serial();
     let (window, root) = open(cx, settings(), true);
+    send(cx, &root, Event::Snapshot(Arc::new(snapshot_ids(&["a"]))));
     cx.update_window(window, |_, window, cx| {
         root.update(cx, |root, cx| root.open_item("a".to_string(), window, cx));
     })
@@ -570,6 +583,11 @@ fn a_long_default_value_wraps_instead_of_being_cut(cx: &mut TestAppContext) {
 fn switching_items_drops_the_previous_detail_rows(cx: &mut TestAppContext) {
     let _serial = crate::test_lock::serial();
     let (window, root) = open(cx, settings(), true);
+    send(
+        cx,
+        &root,
+        Event::Snapshot(Arc::new(snapshot_ids(&["a", "b"]))),
+    );
     cx.update_window(window, |_, window, cx| {
         root.update(cx, |root, cx| root.open_item("a".to_string(), window, cx));
     })
@@ -594,9 +612,373 @@ fn switching_items_drops_the_previous_detail_rows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn opening_a_reprompt_item_asks_for_the_master_password(cx: &mut TestAppContext) {
+    let _serial = crate::test_lock::serial();
+    let (window, root, mut commands) = open_recording(cx, settings(), true);
+    let mut protected = login("a", "Protected", false);
+    protected.reprompt = true;
+    send(
+        cx,
+        &root,
+        Event::Snapshot(Arc::new(VaultSnapshot {
+            items: vec![protected],
+            ..VaultSnapshot::default()
+        })),
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| {
+            root.open_item("a".to_string(), window, cx);
+            assert!(root.reprompt.is_some());
+            root.reprompt_password
+                .update(cx, |input, cx| input.set_value("master", window, cx));
+            root.submit_reprompt(cx);
+        });
+    })
+    .unwrap();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ForgetReprompt { id }) if id == "a"
+    ));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::VerifyReprompt { id, .. }) if id == "a"
+    ));
+
+    send(
+        cx,
+        &root,
+        Event::RepromptVerified {
+            id: "a".to_string(),
+        },
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Detail { id }) if id == "a"
+    ));
+}
+
+#[gpui_kit::test]
+fn reopening_a_failed_reprompt_item_keeps_the_new_answer(cx: &mut TestAppContext) {
+    let _serial = crate::test_lock::serial();
+    let (window, root, mut commands) = open_recording(cx, settings(), true);
+    let mut protected = login("a", "Protected", false);
+    protected.reprompt = true;
+    send(
+        cx,
+        &root,
+        Event::Snapshot(Arc::new(VaultSnapshot {
+            items: vec![protected],
+            ..VaultSnapshot::default()
+        })),
+    );
+    // A previous request failed after selecting the item.
+    cx.update(|cx| {
+        root.update(cx, |root, _| {
+            root.detail.selected_id = Some("a".to_string())
+        });
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| root.open_item("a".to_string(), window, cx));
+    })
+    .unwrap();
+    send(
+        cx,
+        &root,
+        Event::RepromptVerified {
+            id: "a".to_string(),
+        },
+    );
+
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ForgetReprompt { id }) if id == "a"
+    ));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Detail { id }) if id == "a"
+    ));
+}
+
+#[gpui_kit::test]
+fn copying_a_reprompt_password_asks_first(cx: &mut TestAppContext) {
+    let _serial = crate::test_lock::serial();
+    let (_window, root, mut commands) = open_recording(cx, settings(), true);
+    let mut protected = login("a", "Protected", false);
+    protected.reprompt = true;
+    send(
+        cx,
+        &root,
+        Event::Snapshot(Arc::new(VaultSnapshot {
+            items: vec![protected],
+            ..VaultSnapshot::default()
+        })),
+    );
+
+    send(
+        cx,
+        &root,
+        Event::PasswordCopied {
+            id: "a".to_string(),
+            result: Err(CoreError::RepromptRequired),
+        },
+    );
+    cx.update(|cx| assert!(root.read(cx).reprompt.is_some()));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ForgetReprompt { id }) if id == "a"
+    ));
+
+    send(
+        cx,
+        &root,
+        Event::RepromptVerified {
+            id: "a".to_string(),
+        },
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::CopyPassword { id }) if id == "a"
+    ));
+
+    // A second click while the first result is in flight must not reuse the answer.
+    cx.update(|cx| {
+        root.update(cx, |root, _| root.copy_item_password("a".to_string()));
+    });
+    assert!(commands.try_recv().is_err());
+
+    send(
+        cx,
+        &root,
+        Event::PasswordCopied {
+            id: "a".to_string(),
+            result: Ok(Zeroizing::new("secret".to_string())),
+        },
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ForgetReprompt { id }) if id == "a"
+    ));
+}
+
+#[gpui_kit::test]
+fn destroying_the_window_forgets_the_open_reprompt_detail(cx: &mut TestAppContext) {
+    let _serial = crate::test_lock::serial();
+    let settings = Settings {
+        destroy_on_hide: true,
+        ..settings()
+    };
+    let (window, root, mut commands) = open_recording(cx, settings, true);
+    cx.update(|cx| {
+        root.update(cx, |root, _| {
+            root.detail.selected_id = Some("a".to_string());
+        });
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| root.close_to_tray(window, cx));
+    })
+    .unwrap();
+
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ForgetReprompt { id }) if id == "a"
+    ));
+}
+
+#[gpui_kit::test]
+fn a_reprompt_cannot_be_closed_while_its_answer_is_checked(cx: &mut TestAppContext) {
+    let _serial = crate::test_lock::serial();
+    let (window, root, mut commands) = open_recording(cx, settings(), true);
+    let mut protected = login("a", "Protected", false);
+    protected.reprompt = true;
+    send(
+        cx,
+        &root,
+        Event::Snapshot(Arc::new(VaultSnapshot {
+            items: vec![protected],
+            ..VaultSnapshot::default()
+        })),
+    );
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| {
+            root.open_item("a".to_string(), window, cx);
+        });
+    })
+    .unwrap();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ForgetReprompt { id }) if id == "a"
+    ));
+
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| {
+            root.reprompt_password
+                .update(cx, |input, cx| input.set_value("wrong", window, cx));
+            root.submit_reprompt(cx);
+        });
+    })
+    .unwrap();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::VerifyReprompt { id, .. }) if id == "a"
+    ));
+
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| root.close_reprompt(window, cx));
+    })
+    .unwrap();
+    cx.update(|cx| assert!(root.read(cx).reprompt.is_some()));
+
+    send(
+        cx,
+        &root,
+        Event::RepromptFailed {
+            id: "a".to_string(),
+            err: CoreError::InvalidMasterPassword,
+        },
+    );
+    cx.update(|cx| {
+        let root = root.read(cx);
+        let pane = root.reprompt.as_ref().expect("the prompt is still open");
+        assert!(!pane.busy);
+        assert!(pane.problem.is_some());
+        assert!(root.reprompt_password.read(cx).value().is_empty());
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| root.close_reprompt(window, cx));
+    })
+    .unwrap();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ForgetReprompt { id }) if id == "a"
+    ));
+    cx.update(|cx| assert!(root.read(cx).reprompt.is_none()));
+}
+
+#[gpui_kit::test]
+fn a_save_that_now_needs_a_reprompt_reopens_the_item(cx: &mut TestAppContext) {
+    let _serial = crate::test_lock::serial();
+    let (window, root, mut commands) = open_recording(cx, settings(), true);
+    let mut protected = login("a", "Protected", false);
+    protected.reprompt = true;
+    send(
+        cx,
+        &root,
+        Event::Snapshot(Arc::new(VaultSnapshot {
+            items: vec![protected],
+            ..VaultSnapshot::default()
+        })),
+    );
+    cx.update(|cx| {
+        root.update(cx, |root, _| {
+            let cached = detail("a", None);
+            root.detail.rows = Arc::new(crate::detail::rows(&cached));
+            root.detail.item = Some(cached);
+            root.detail.selected_id = Some("a".to_string());
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| {
+            root.request_editor("a".to_string(), window, cx);
+        });
+    })
+    .unwrap();
+    let generation = match commands.try_recv() {
+        Ok(Command::Editor { id, generation }) if id == "a" => generation,
+        _ => panic!("expected an editor command"),
+    };
+
+    send(
+        cx,
+        &root,
+        Event::WriteFailed {
+            generation,
+            err: CoreError::RepromptRequired,
+        },
+    );
+
+    cx.update(|cx| {
+        let root = root.read(cx);
+        assert!(root.editor.is_none());
+        assert!(root.reprompt.is_some());
+        assert!(root.detail.item.is_none());
+        assert!(root.detail.rows.is_empty());
+        assert!(root.detail.selected_id.is_none());
+    });
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ForgetReprompt { id }) if id == "a"
+    ));
+}
+
+#[gpui_kit::test]
+fn hidden_passwords_show_the_notice_and_omit_the_password_row(cx: &mut TestAppContext) {
+    let _serial = crate::test_lock::serial();
+    let (window, root) = open(cx, settings(), true);
+    send(cx, &root, Event::Snapshot(Arc::new(snapshot_ids(&["a"]))));
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| root.open_item("a".to_string(), window, cx));
+    })
+    .unwrap();
+
+    let mut item = detail("a", None);
+    item.view_password = false;
+    item.password = None;
+    send(cx, &root, Event::Detail(Box::new(item)));
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("detail-secrets-hidden").is_some());
+        assert!(window.try_find("value-password").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hidden_passwords_omit_the_secret_fields_from_the_editor(cx: &mut TestAppContext) {
+    let _serial = crate::test_lock::serial();
+    let (window, root, mut commands) = open_recording(cx, settings(), true);
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| {
+            root.request_editor("a".to_string(), window, cx);
+        })
+    })
+    .unwrap();
+    let generation = match commands.try_recv() {
+        Ok(Command::Editor { id, generation }) if id == "a" => generation,
+        _ => panic!("expected an editor command"),
+    };
+
+    let mut editor = editor_data("a", "rev");
+    editor.draft.secrets_viewable = false;
+    editor.draft.password = Zeroizing::new(String::new());
+    editor.draft.totp = Zeroizing::new(String::new());
+    send(
+        cx,
+        &root,
+        Event::Editor {
+            editor: Box::new(editor),
+            generation,
+        },
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("editor-password").is_none());
+        assert!(window.try_find("editor-totp").is_none());
+        assert!(window.try_find("editor-secrets-hidden").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn a_totp_update_rebuilds_the_detail_rows(cx: &mut TestAppContext) {
     let _serial = crate::test_lock::serial();
     let (window, root) = open(cx, settings(), true);
+    send(cx, &root, Event::Snapshot(Arc::new(snapshot_ids(&["a"]))));
     cx.update_window(window, |_, window, cx| {
         root.update(cx, |root, cx| root.open_item("a".to_string(), window, cx));
     })
@@ -636,6 +1018,46 @@ fn a_totp_update_rebuilds_the_detail_rows(cx: &mut TestAppContext) {
         assert_eq!(
             row.copy_value.as_ref().map(|value| value.as_str()),
             Some("222222")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_totp_that_became_hidden_stops_the_ticker(cx: &mut TestAppContext) {
+    let _serial = crate::test_lock::serial();
+    let (window, root) = open(cx, settings(), true);
+    send(cx, &root, Event::Snapshot(Arc::new(snapshot_ids(&["a"]))));
+    cx.update_window(window, |_, window, cx| {
+        root.update(cx, |root, cx| root.open_item("a".to_string(), window, cx));
+    })
+    .unwrap();
+    send(
+        cx,
+        &root,
+        Event::Detail(Box::new(detail(
+            "a",
+            Some(TotpCode {
+                code: "111111".to_string(),
+                remaining: 30,
+            }),
+        ))),
+    );
+    send(
+        cx,
+        &root,
+        Event::TotpFailed {
+            id: "a".to_string(),
+            err: CoreError::PasswordNotViewable,
+        },
+    );
+
+    cx.update(|cx| {
+        let root = root.read(cx);
+        assert!(
+            root.detail
+                .item
+                .as_ref()
+                .is_some_and(|item| item.totp.is_none())
         );
     });
 }

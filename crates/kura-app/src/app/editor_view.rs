@@ -32,6 +32,7 @@ impl EditorPane {
         self.revision = Some(editor.revision);
         self.loading = false;
         self.saving = false;
+        self.secrets_viewable = editor.draft.secrets_viewable;
         self.problem = None;
         let draft = editor.draft;
         set_input(&self.name, &draft.name, window, cx);
@@ -108,6 +109,7 @@ impl EditorPane {
             folder_id: self.folder_id.clone(),
             favorite: self.favorite,
             fields,
+            secrets_viewable: self.secrets_viewable,
         }
     }
 }
@@ -155,6 +157,7 @@ impl Root {
             generation,
             loading,
             saving: false,
+            secrets_viewable: true,
             problem: None,
             name,
             username,
@@ -297,6 +300,9 @@ impl Root {
         let Some(pane) = self.editor.as_mut().filter(|pane| !pane.saving) else {
             return;
         };
+        if kind == LoginFieldKind::Hidden && !pane.secrets_viewable {
+            return;
+        }
         let Some(field) = pane.fields.get_mut(ix) else {
             return;
         };
@@ -509,11 +515,22 @@ impl Root {
             return overlay.child(card.focus_trap("editor-dialog-trap", &focus));
         }
 
-        let (name_empty, favorite, problem, name, username, password, totp, notes) = {
+        let (
+            name_empty,
+            favorite,
+            secrets_viewable,
+            problem,
+            name,
+            username,
+            password,
+            totp,
+            notes,
+        ) = {
             let pane = self.editor.as_ref().expect("the editor is open");
             (
                 pane.name.read(cx).value().trim().is_empty(),
                 pane.favorite,
+                pane.secrets_viewable,
                 pane.problem
                     .as_ref()
                     .map(|problem| super::problem_text(Some(problem))),
@@ -586,40 +603,53 @@ impl Root {
                             .disabled(saving),
                         muted,
                     ))
-                    .child(field(
-                        t!("editor.password").to_string(),
-                        Input::new(&password)
-                            .id("editor-password")
-                            .aria_label(t!("editor.password"))
-                            .disabled(saving)
-                            .suffix(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("editor-password-generate")
-                                            .ghost()
-                                            .icon(AssetIcon::Dices)
-                                            .tooltip(t!("editor.generate"))
-                                            .accessibility_label(t!("editor.generate"))
-                                            .disabled(saving)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_generator(true, window, cx)
-                                            })),
-                                    )
-                                    .child(secret_toggle("editor-password-mask", saving, cx)),
-                            ),
-                        muted,
-                    ))
-                    .child(field(
-                        t!("editor.totp").to_string(),
-                        Input::new(&totp)
-                            .id("editor-totp")
-                            .aria_label(t!("editor.totp"))
-                            .disabled(saving)
-                            .suffix(secret_toggle("editor-totp-mask", saving, cx)),
-                        muted,
-                    ))
+                    .when(secrets_viewable, |this| {
+                        this.child(field(
+                            t!("editor.password").to_string(),
+                            Input::new(&password)
+                                .id("editor-password")
+                                .aria_label(t!("editor.password"))
+                                .disabled(saving)
+                                .suffix(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("editor-password-generate")
+                                                .ghost()
+                                                .icon(AssetIcon::Dices)
+                                                .tooltip(t!("editor.generate"))
+                                                .accessibility_label(t!("editor.generate"))
+                                                .disabled(saving)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_generator(true, window, cx)
+                                                })),
+                                        )
+                                        .child(secret_toggle("editor-password-mask", saving, cx)),
+                                ),
+                            muted,
+                        ))
+                        .child(field(
+                            t!("editor.totp").to_string(),
+                            Input::new(&totp)
+                                .id("editor-totp")
+                                .aria_label(t!("editor.totp"))
+                                .disabled(saving)
+                                .suffix(secret_toggle("editor-totp-mask", saving, cx)),
+                            muted,
+                        ))
+                    })
+                    .when(!secrets_viewable, |this| {
+                        this.child(
+                            div()
+                                .id("editor-secrets-hidden")
+                                .test_support()
+                                .role(Role::Alert)
+                                .text_sm()
+                                .text_color(muted)
+                                .child(t!("editor.secrets_hidden")),
+                        )
+                    })
                     .child(
                         v_flex()
                             .gap_2()
@@ -803,13 +833,14 @@ impl Root {
         let Some(pane) = &self.editor else {
             return Vec::new();
         };
+        let secrets_viewable = pane.secrets_viewable;
         let mut rows = Vec::new();
         for (ix, field) in pane.fields.iter().enumerate() {
             let name = field.name.clone();
             let value = field.value.clone();
             let kind = field.kind;
             let type_label = field_kind_label(kind);
-            let type_choices = field_kind_choices(ix, kind, cx);
+            let type_choices = field_kind_choices(ix, kind, secrets_viewable, cx);
             let value_element: AnyElement = match kind {
                 LoginFieldKind::Text | LoginFieldKind::Hidden => {
                     let mut value_input = Input::new(&value)
@@ -1098,6 +1129,7 @@ fn match_choices(
 fn field_kind_choices(
     ix: usize,
     current: LoginFieldKind,
+    secrets_viewable: bool,
     cx: &mut Context<Root>,
 ) -> Rc<Vec<EditorChoice>> {
     let mut choices = Vec::new();
@@ -1106,6 +1138,9 @@ fn field_kind_choices(
         LoginFieldKind::Hidden,
         LoginFieldKind::Boolean,
     ] {
+        if kind == LoginFieldKind::Hidden && !secrets_viewable {
+            continue;
+        }
         let active = current == kind;
         choices.push(EditorChoice {
             label: field_kind_label(kind),

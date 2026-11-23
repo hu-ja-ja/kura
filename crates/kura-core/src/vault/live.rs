@@ -280,6 +280,7 @@ fn draft(name: String) -> LoginDraft {
             field(LoginFieldKind::Text, "Plain", "text"),
             field(LoginFieldKind::Boolean, "Flag", "true"),
         ],
+        secrets_viewable: true,
     }
 }
 

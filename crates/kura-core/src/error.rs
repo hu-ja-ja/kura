@@ -28,6 +28,12 @@ pub enum CoreError {
     Conflict,
     /// The item cannot be changed: not a login, partial, deleted, or no edit permission.
     NotEditable,
+    /// The item asks for the master password before showing its secrets.
+    RepromptRequired,
+    /// The organization does not allow reading this password, TOTP, or hidden field.
+    PasswordNotViewable,
+    /// The master password entered for a reprompt was wrong.
+    InvalidMasterPassword,
     /// A typed value cannot be saved. Carries a static, non-secret field label.
     InvalidInput(&'static str),
     /// The item has no TOTP key.
@@ -62,6 +68,9 @@ impl CoreError {
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
             Self::NotEditable => "not_editable",
+            Self::RepromptRequired => "reprompt_required",
+            Self::PasswordNotViewable => "password_not_viewable",
+            Self::InvalidMasterPassword => "invalid_master_password",
             Self::InvalidInput(_) => "invalid_input",
             Self::NoTotp => "no_totp",
             Self::NoPassword => "no_password",
@@ -99,6 +108,9 @@ mod tests {
             CoreError::NotFound,
             CoreError::Conflict,
             CoreError::NotEditable,
+            CoreError::RepromptRequired,
+            CoreError::PasswordNotViewable,
+            CoreError::InvalidMasterPassword,
             CoreError::InvalidInput("a static field"),
             CoreError::NoTotp,
             CoreError::NoPassword,

@@ -492,6 +492,15 @@ detail:
   ssn:
     en: "SSN"
     ja: "社会保障番号"
+  passport_number:
+    en: "Passport number"
+    ja: "パスポート番号"
+  license_number:
+    en: "License number"
+    ja: "免許証番号"
+  secrets_hidden:
+    en: "Your organization does not allow viewing the password, one-time code, or hidden fields."
+    ja: "この組織ではパスワード、ワンタイムコード、非表示フィールドを表示できません。"
   public_key:
     en: "Public key"
     ja: "公開鍵"
@@ -539,6 +548,12 @@ editor:
   totp:
     en: "TOTP seed"
     ja: "TOTPのシード"
+  secrets_hidden:
+    en: "Your organization hides the password, one-time code, and hidden fields. They will be kept unchanged."
+    ja: "この組織ではパスワード、ワンタイムコード、非表示フィールドを表示できません。保存しても変更されません。"
+  reprompt_closed:
+    en: "This item now needs the master password. The form was closed; open the item and try again."
+    ja: "この項目はマスターパスワードが必要になりました。編集画面を閉じました。項目を開き直してください。"
   uris:
     en: "URLs"
     ja: "URL"
@@ -701,6 +716,17 @@ generator:
     en: "Copy"
     ja: "コピー"
 
+reprompt:
+  title:
+    en: "Master password required"
+    ja: "マスターパスワードが必要です"
+  body:
+    en: "Enter the master password to continue with %{name}."
+    ja: "%{name} を続けるにはマスターパスワードを入力してください。"
+  confirm:
+    en: "Open"
+    ja: "開く"
+
 item_kind:
   login:
     en: "Login"
@@ -725,6 +751,9 @@ error:
   missing_input:
     en: "Enter your email and master password."
     ja: "メールアドレスとマスターパスワードを入力してください。"
+  missing_reprompt:
+    en: "Enter the master password."
+    ja: "マスターパスワードを入力してください。"
   invalid_credentials:
     en: "The email or the master password is wrong."
     ja: "メールアドレスかマスターパスワードが違います。"
@@ -758,6 +787,15 @@ error:
   not_editable:
     en: "This item cannot be changed."
     ja: "この項目は変更できません。"
+  reprompt_required:
+    en: "Enter the master password before opening this item."
+    ja: "この項目を開くにはマスターパスワードを入力してください。"
+  password_not_viewable:
+    en: "Your organization does not allow viewing this password or code."
+    ja: "この組織ではこのパスワードやコードを表示できません。"
+  invalid_master_password:
+    en: "The master password is wrong."
+    ja: "マスターパスワードが違います。"
   invalid_input:
     en: "Check the name and folder, then try again."
     ja: "名前とフォルダを確認して、もう一度試してください。"

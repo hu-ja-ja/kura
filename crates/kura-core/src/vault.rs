@@ -3,9 +3,9 @@
 //! Wraps the Bitwarden SDK so the UI never sees SDK types and never blocks on
 //! the network.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use bitwarden_core::auth::login::PreloginError;
@@ -89,6 +89,14 @@ pub struct Vault {
     /// Whether the installed user id came from the server profile rather than
     /// an older saved file's generated id.
     user_id_confirmed: AtomicBool,
+    /// The master-password wrapping of the user key. Used to verify a reprompt
+    /// without a network request. Cleared on lock.
+    unlock_data: StdRwLock<Option<MasterPasswordUnlockData>>,
+    /// Items whose reprompt was answered in this unlock. The core does not
+    /// expire an answer on its own: the UI must call `forget_reprompt` when a
+    /// detail or the window that held it goes away. Lock and unlock also clear
+    /// the set.
+    reprompt_verified: Mutex<HashSet<String>>,
 }
 
 /// Everything needed to open the vault again with only the master password.
@@ -163,6 +171,8 @@ impl Vault {
             api_url,
             operations: RwLock::new(()),
             user_id_confirmed: AtomicBool::new(false),
+            unlock_data: StdRwLock::new(None),
+            reprompt_verified: Mutex::new(HashSet::new()),
         })
     }
 
@@ -247,8 +257,31 @@ impl Vault {
         // so put back the one a password sign-in uses.
         self.install_password_login_method(&saved.unlock.salt, &saved.unlock.kdf)
             .await?;
+        self.store_unlock_data(saved.unlock.clone());
 
         Ok(())
+    }
+
+    fn store_unlock_data(&self, data: MasterPasswordUnlockData) {
+        self.reprompt_verified
+            .lock()
+            .expect("the reprompt lock is not poisoned")
+            .clear();
+        *self
+            .unlock_data
+            .write()
+            .expect("the unlock data lock is not poisoned") = Some(data);
+    }
+
+    fn clear_unlock_data(&self) {
+        *self
+            .unlock_data
+            .write()
+            .expect("the unlock data lock is not poisoned") = None;
+        self.reprompt_verified
+            .lock()
+            .expect("the reprompt lock is not poisoned")
+            .clear();
     }
 
     async fn install_password_login_method(
@@ -286,6 +319,7 @@ impl Vault {
     /// Drop the keys but keep the client and its encrypted items for the next
     /// unlock. Nothing about the vault reaches the disk.
     pub async fn lock(&self) {
+        self.clear_unlock_data();
         self.client.unlock().lock().await;
     }
 
@@ -368,6 +402,16 @@ impl Vault {
             .get_user_id()
             .ok_or(CoreError::Internal("read the user id"))?;
 
+        let unlock = MasterPasswordUnlockData {
+            kdf,
+            salt,
+            master_key_wrapped_user_key: master_key
+                .encrypt_user_key(&user_key)
+                .map_err(|_| CoreError::Internal("wrap the user key"))?,
+            contained_key_id: None,
+        };
+        self.store_unlock_data(unlock.clone());
+
         Ok(SavedSession {
             email: email.trim().to_string(),
             user_id,
@@ -375,20 +419,72 @@ impl Vault {
             api_url: self.api_url.clone(),
             tokens,
             crypto_state,
-            unlock: MasterPasswordUnlockData {
-                kdf,
-                salt,
-                master_key_wrapped_user_key: master_key
-                    .encrypt_user_key(&user_key)
-                    .map_err(|_| CoreError::Internal("wrap the user key"))?,
-                contained_key_id: None,
-            },
+            unlock,
             user_id_confirmed: true,
         })
     }
 
     pub fn is_unlocked(&self) -> bool {
         self.client.is_unlocked()
+    }
+
+    /// Verify the master password entered for an item and mark that item as
+    /// answered. The KDF runs off the worker so a lock is not blocked. The
+    /// caller must forget the answer when the view closes.
+    pub async fn verify_reprompt(&self, id: &str, password: &str) -> Result<(), CoreError> {
+        if !self.is_unlocked() {
+            return Err(CoreError::Internal(
+                "verify a reprompt without an open vault",
+            ));
+        }
+        let unlock = self
+            .unlock_data
+            .read()
+            .expect("the unlock data lock is not poisoned")
+            .clone()
+            .ok_or(CoreError::Internal(
+                "the master password wrapping is not available",
+            ))?;
+        let password = Zeroizing::new(password.to_string());
+        let matches = tokio::task::spawn_blocking(move || {
+            let master_key = MasterKey::derive(password.as_str(), &unlock.salt, &unlock.kdf)
+                .map_err(|_| CoreError::Internal("derive the master key for reprompt"))?;
+            Ok::<bool, CoreError>(
+                master_key
+                    .decrypt_user_key(unlock.master_key_wrapped_user_key.clone())
+                    .is_ok(),
+            )
+        })
+        .await
+        .map_err(|_| CoreError::Internal("verify the master password"))??;
+        if !matches {
+            return Err(CoreError::InvalidMasterPassword);
+        }
+        self.reprompt_verified
+            .lock()
+            .expect("the reprompt lock is not poisoned")
+            .insert(id.to_string());
+        Ok(())
+    }
+
+    pub fn forget_reprompt(&self, id: &str) {
+        self.reprompt_verified
+            .lock()
+            .expect("the reprompt lock is not poisoned")
+            .remove(id);
+    }
+
+    fn ensure_reprompt(&self, id: &str, view: &CipherView) -> Result<(), CoreError> {
+        if view.reprompt != bitwarden_vault::CipherRepromptType::None
+            && !self
+                .reprompt_verified
+                .lock()
+                .expect("the reprompt lock is not poisoned")
+                .contains(id)
+        {
+            return Err(CoreError::RepromptRequired);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -465,6 +561,8 @@ impl Vault {
             self.enable_strict_decryption().await;
             self.install_user_id(self.profile_user_id().await?).await?;
             self.user_id_confirmed.store(true, Ordering::SeqCst);
+            // The app persists the session next. `saved_session` stores the
+            // master-password wrapping that reprompt verification needs.
         }
         Ok(outcome)
     }
@@ -555,6 +653,7 @@ impl Vault {
         }
         let view = self.cipher_view(id).await?;
         ensure_editable(&view)?;
+        self.ensure_reprompt(id, &view)?;
         editor_from_view(view)
     }
 
@@ -608,6 +707,7 @@ impl Vault {
         self.sync_locked(false).await?;
         let view = self.cipher_view(id).await?;
         ensure_editable(&view)?;
+        self.ensure_reprompt(id, &view)?;
         if !revision_matches(&view, opened_revision) {
             return Err(CoreError::Conflict);
         }
@@ -644,7 +744,10 @@ impl Vault {
         let id: CipherId = id.parse().map_err(|_| CoreError::NotFound)?;
         match self.client.vault().ciphers().get(id).await {
             Ok(view) if view.deleted_date.is_some() => return Ok(()),
-            Ok(view) => ensure_deletable(&view)?,
+            Ok(view) => {
+                ensure_deletable(&view)?;
+                self.ensure_reprompt(&id.to_string(), &view)?;
+            }
             // A missing local copy could be an unsynced card or note. Do not
             // send its ID through the login-only delete path.
             Err(GetCipherError::ItemNotFound(_)) => return Ok(()),
@@ -757,18 +860,28 @@ impl Vault {
 
     /// Decrypt one item for the detail pane.
     pub async fn detail(&self, id: &str) -> Result<VaultItemDetail, CoreError> {
-        Ok(VaultItemDetail::from(self.cipher_view(id).await?))
+        let view = self.cipher_view(id).await?;
+        self.ensure_reprompt(id, &view)?;
+        Ok(VaultItemDetail::from(view))
     }
 
     /// Generate the current TOTP for one item, without handing out the seed.
     pub async fn totp(&self, id: &str) -> Result<TotpCode, CoreError> {
         let view = self.cipher_view(id).await?;
+        self.ensure_reprompt(id, &view)?;
+        if !view.view_password {
+            return Err(CoreError::PasswordNotViewable);
+        }
         crate::model::totp_for_view(&view).ok_or(CoreError::NoTotp)
     }
 
     /// The password of one login, for the list's copy button.
     pub async fn password(&self, id: &str) -> Result<Zeroizing<String>, CoreError> {
         let view = self.cipher_view(id).await?;
+        self.ensure_reprompt(id, &view)?;
+        if !view.view_password {
+            return Err(CoreError::PasswordNotViewable);
+        }
         view.login
             .and_then(|login| login.password)
             .filter(|password| !password.is_empty())
@@ -878,10 +991,7 @@ fn ensure_editable(view: &CipherView) -> Result<(), CoreError> {
     if view.deleted_date.is_some() {
         return Err(CoreError::NotFound);
     }
-    if !login_view_is_writable(view)
-        || !view.edit
-        || view.reprompt != bitwarden_vault::CipherRepromptType::None
-    {
+    if !login_view_is_writable(view) || !view.edit {
         return Err(CoreError::NotEditable);
     }
     Ok(())
@@ -1076,7 +1186,11 @@ mod tests {
 
     /// An encrypted login in the in-memory repository, the way a sync leaves it.
     async fn add_login(vault: &Vault) {
-        let view: CipherView = serde_json::from_value(serde_json::json!({
+        add_login_with(vault, true, 0, None).await;
+    }
+
+    async fn add_login_with(vault: &Vault, view_password: bool, reprompt: u8, totp: Option<&str>) {
+        let mut value = serde_json::json!({
             "id": "22222222-2222-2222-2222-222222222222",
             "collectionIds": [],
             "name": "GitHub",
@@ -1087,14 +1201,17 @@ mod tests {
                 "uris": [{ "uri": "https://github.com" }]
             },
             "favorite": false,
-            "reprompt": 0,
+            "reprompt": reprompt,
             "organizationUseTotp": false,
-            "edit": false,
-            "viewPassword": true,
+            "edit": true,
+            "viewPassword": view_password,
             "creationDate": "2026-01-01T00:00:00Z",
             "revisionDate": "2026-01-01T00:00:00Z"
-        }))
-        .unwrap();
+        });
+        if let Some(totp) = totp {
+            value["login"]["totp"] = serde_json::json!(totp);
+        }
+        let view: CipherView = serde_json::from_value(value).unwrap();
         let cipher = vault
             .client
             .0
@@ -1150,6 +1267,109 @@ mod tests {
                 .as_deref()
                 .map(String::as_str),
             Some("   ")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reprompt_item_stays_closed_until_the_master_password_is_verified() {
+        let saved = saved_session();
+        let vault = Vault::restore(&saved, PASSWORD).await.unwrap();
+        let id = "22222222-2222-2222-2222-222222222222";
+        add_login_with(&vault, true, 1, Some("JBSWY3DPEHPK3PXP")).await;
+
+        assert_eq!(
+            vault.detail(id).await.err(),
+            Some(CoreError::RepromptRequired)
+        );
+        assert_eq!(
+            vault.password(id).await.err(),
+            Some(CoreError::RepromptRequired)
+        );
+        assert_eq!(
+            vault.totp(id).await.err(),
+            Some(CoreError::RepromptRequired)
+        );
+        assert_eq!(
+            vault.editor(id).await.err(),
+            Some(CoreError::RepromptRequired)
+        );
+        assert_eq!(
+            vault.delete_login(id).await.err(),
+            Some(CoreError::RepromptRequired)
+        );
+        assert_eq!(
+            vault.verify_reprompt(id, "wrong").await,
+            Err(CoreError::InvalidMasterPassword)
+        );
+        assert_eq!(vault.verify_reprompt(id, PASSWORD).await, Ok(()));
+        assert!(vault.detail(id).await.is_ok());
+        assert_eq!(vault.password(id).await.unwrap().as_str(), "   ");
+        assert!(vault.totp(id).await.is_ok());
+        assert!(vault.editor(id).await.is_ok());
+
+        vault.forget_reprompt(id);
+        assert_eq!(
+            vault.detail(id).await.err(),
+            Some(CoreError::RepromptRequired)
+        );
+
+        assert_eq!(vault.verify_reprompt(id, PASSWORD).await, Ok(()));
+        vault.lock().await;
+        vault.unlock(&saved, PASSWORD).await.unwrap();
+        assert_eq!(
+            vault.detail(id).await.err(),
+            Some(CoreError::RepromptRequired)
+        );
+    }
+
+    #[tokio::test]
+    async fn hidden_passwords_are_not_returned_by_reads() {
+        let vault = Vault::restore(&saved_session(), PASSWORD).await.unwrap();
+        let id = "22222222-2222-2222-2222-222222222222";
+        add_login_with(&vault, false, 0, Some("JBSWY3DPEHPK3PXP")).await;
+
+        let detail = vault.detail(id).await.unwrap();
+        assert!(!detail.view_password);
+        assert!(detail.password.is_none());
+        assert!(detail.totp.is_none());
+        assert_eq!(
+            vault.password(id).await.err(),
+            Some(CoreError::PasswordNotViewable)
+        );
+        assert_eq!(
+            vault.totp(id).await.err(),
+            Some(CoreError::PasswordNotViewable)
+        );
+
+        let editor = vault.editor(id).await.unwrap();
+        assert!(!editor.draft.secrets_viewable);
+        assert!(editor.draft.password.is_empty());
+        assert!(editor.draft.totp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_listed_item_carries_the_reprompt_and_copy_flags() {
+        let vault = Vault::restore(&saved_session(), PASSWORD).await.unwrap();
+        add_login_with(&vault, false, 1, None).await;
+
+        let snapshot = vault.snapshot().await.unwrap();
+        let item = snapshot.items.first().expect("the item is listed");
+        assert!(!item.can_copy_password);
+        assert!(item.reprompt);
+    }
+
+    #[tokio::test]
+    async fn a_locked_vault_cannot_verify_a_reprompt() {
+        let vault = Vault::restore(&saved_session(), PASSWORD).await.unwrap();
+        let id = "22222222-2222-2222-2222-222222222222";
+        add_login_with(&vault, true, 1, None).await;
+        vault.lock().await;
+
+        assert_eq!(
+            vault.verify_reprompt(id, PASSWORD).await,
+            Err(CoreError::Internal(
+                "verify a reprompt without an open vault"
+            ))
         );
     }
 
@@ -1274,7 +1494,8 @@ mod tests {
 
         let mut protected = view();
         protected.reprompt = bitwarden_vault::CipherRepromptType::Password;
-        assert_eq!(ensure_editable(&protected), Err(CoreError::NotEditable));
+        // Reprompt is enforced by Vault, not by the pure capability checks.
+        assert_eq!(ensure_editable(&protected), Ok(()));
         assert_eq!(ensure_deletable(&protected), Ok(()));
 
         let mut delete_permission = view();

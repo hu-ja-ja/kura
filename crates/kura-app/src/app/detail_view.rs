@@ -42,6 +42,7 @@ impl Root {
                 folder,
                 detail.can_edit,
                 detail.can_delete,
+                detail.view_password,
             )
         });
         let totp_remaining = self
@@ -77,7 +78,7 @@ impl Root {
             .gap_4()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        let Some((name, kind, favorite, folder, can_edit, can_delete)) = data else {
+        let Some((name, kind, favorite, folder, can_edit, can_delete, view_password)) = data else {
             let (title, hint) = if loading {
                 (t!("detail.loading"), t!("detail.loading_hint"))
             } else {
@@ -200,6 +201,18 @@ impl Root {
                 banner = banner.child(button);
             }
             card = card.child(banner);
+        }
+
+        if !view_password {
+            card = card.child(
+                div()
+                    .id("detail-secrets-hidden")
+                    .test_support()
+                    .role(Role::Alert)
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child(t!("detail.secrets_hidden")),
+            );
         }
 
         let mut children = Vec::new();

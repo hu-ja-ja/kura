@@ -196,13 +196,23 @@ because Kura does not match them.
 
 - `snapshot` lists the vault, decrypts list fields, drops deleted items, and
   returns every folder it can read. A folder failure must not hide the list.
-  Items that cannot be decrypted are counted, not fatal.
-- `detail` decrypts one item by id and maps it to `VaultItemDetail`.
+  Items that cannot be decrypted are counted, not fatal. Each row carries the
+  server's `reprompt` flag and whether `view_password` allows copying the
+  password; a partial (PAM-gated) item never offers its password.
+- `detail` decrypts one item by id and maps it to `VaultItemDetail`. An item
+  with `reprompt` stays closed until `verify_reprompt` confirms the master
+  password locally. The answer is kept per item until the detail closes, a
+  prompted copy finishes, the prompt is dismissed, or the vault locks.
+- `view_password = false` hides the password, the TOTP seed, and hidden custom
+  fields from `detail`, `password`, and `totp`. The organization may still let
+  the user edit the other fields.
 - `totp` generates the current code from the stored seed without returning the
   seed.
 - `password` returns a `Zeroizing<String>` for the list's copy button.
-- `editor` decrypts one login only when the user starts editing. The TOTP
-  seed is not kept by an ordinary detail view.
+- `editor` decrypts one login only when the user starts editing, and only after
+  any reprompt it requires is answered. A form opened while secrets are hidden carries
+  `secrets_viewable = false`; password, TOTP, and hidden fields are not loaded
+  into it.
 - `create_login`, `edit_login`, and `delete_login` are the only write paths.
   An edit syncs, compares the revision the form opened with, and only then
   builds `CipherEditRequest` from a fresh `CipherView`. Deleted items use
@@ -213,8 +223,12 @@ because Kura does not match them.
 - Only login items are writable. Cards, identities, notes, SSH keys, passkeys,
   attachments, organizations, and collections stay display-only or preserved.
 - Edit uses `edit` permission; delete uses the separate `permissions.delete`
-  when the server supplies it. Master-password-reprompt items are read-only
-  until a reprompt flow exists.
+  when the server supplies it. Reprompt is a read guard, not a write
+  permission: `editor`, `edit_login`, and `delete_login` require the item's
+  reprompt to be answered first.
+- A form opened with `view_password = false` never writes its empty password,
+  TOTP, or hidden fields back. The fresh view's values are preserved even when
+  the permission changes while the form is open.
 - Strict cipher field decryption is enabled after authentication and on
   restore. A legacy item with an unreadable field cannot be opened for editing
   and then saved with that field erased.
@@ -523,9 +537,10 @@ clipboard contents. There is no offline vault cache yet; every unlock syncs.
   ([DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata))
   to the current Windows user. The file is safe against another account, a
   backup, or another machine, not against code already running as the user.
-- Passwords, notes, card numbers, SSNs, SSH private keys, and custom field
-  values are wrapped in `Zeroizing`. The decrypted detail, edit draft, and TOTP
-  seed are dropped when the dialog closes or the vault locks.
+- Passwords, notes, card numbers, SSNs, passport and license numbers, SSH
+  private keys, and custom field values are wrapped in `Zeroizing`. The
+  decrypted detail, edit draft, TOTP seed, and reprompt answer are dropped when
+  the dialog closes or the vault locks.
 - Crash dumps are disabled before the vault can open. Logs, crash reports, and
   settings never contain a password, token, email, item value, or server
   response body.
@@ -551,6 +566,7 @@ against code that already runs as the same Windows user.
 | --- | --- | --- |
 | Another Windows account, a stolen disk, or a backup | DPAPI binds `session.bin` to the current user. Settings and logs hold no secrets. | A process running as the same user can unseal the file and read process memory. |
 | Malware running as the same user | Crash dumps are disabled, secrets are zeroized, the clipboard is wiped, and no plaintext vault cache exists. | Same-user code can read memory, hook the UI, or read the clipboard before the wipe. |
+| Someone else at an unlocked but unattended machine | Master-password re-prompt closes protected items again, and hidden-password permissions keep secrets out of the detail and clipboard. | A user who knows the master password can answer the prompt. This is an interface guard, not a second authentication factor. |
 | A stolen or lost device | Windows account protection and DPAPI protect the saved login at rest. | An attacker who can log in as the user, or attack the Windows account offline, is out of scope. |
 | A malicious or compromised self-hosted server | HTTPS is required, the server must be approved before the master password hash is sent, and saved endpoints are re-checked. | An approved server sees the master password hash and the vault traffic. TLS termination is trusted. |
 | A compromised update feed or signing key | Ed25519 verifies the manifest, SHA-256 verifies the installer, the feed is HTTPS, and redirects and sizes are bounded. | A stolen signing key, or a local attacker who replaces the installer after staging, is out of scope. The installer is not Authenticode-signed. |

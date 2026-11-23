@@ -209,9 +209,9 @@ fn row(
     let muted = cx.theme().muted_foreground;
     let item_id = item.id.clone();
     let username = item.username.clone();
-    let is_login = item.kind == ItemKind::Login;
+    let can_copy_password = item.can_copy_password;
     let has_username = !username.is_empty();
-    let has_actions = has_username || (is_login && on_copy_password.is_some());
+    let has_actions = has_username || (can_copy_password && on_copy_password.is_some());
 
     let row = h_flex()
         .id(SharedString::from(format!("row-menu-{}", item.id)))
@@ -272,7 +272,7 @@ fn row(
                         }),
                 );
             }
-            if is_login && let Some(handler) = on_copy_password.as_ref() {
+            if can_copy_password && let Some(handler) = on_copy_password.as_ref() {
                 let handler = handler.clone();
                 let id = item_id.clone();
                 menu = menu.item(

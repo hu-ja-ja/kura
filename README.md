@@ -17,7 +17,7 @@ Native Windows client for Bitwarden.
 - **Generator:** Passwords and passphrases with the same options and word list as the Bitwarden clients.
 - **Actions:** Copy credentials and TOTP codes; open URIs.
 - **Desktop:** System tray, auto-lock, autostart, and single-instance support.
-- **Security:** Protected saved login, clipboard auto-clear after 30 seconds, and screen capture protection.
+- **Security:** Master-password re-prompt, organization hidden-password permissions, protected saved login, clipboard auto-clear after 30 seconds, and screen capture protection.
 - **Updates:** Updates verified against an Ed25519-signed manifest.
 - **Languages:** English and Japanese UI.
 

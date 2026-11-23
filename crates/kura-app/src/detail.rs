@@ -122,11 +122,14 @@ pub fn rows(detail: &VaultItemDetail) -> Vec<DetailRow> {
             ));
         }
         if let Some(value) = &card.number {
-            rows.push(DetailRow::new(
-                "card-number",
-                t!("detail.card_number").to_string(),
-                value.to_string(),
-            ));
+            rows.push(
+                DetailRow::new(
+                    "card-number",
+                    t!("detail.card_number").to_string(),
+                    value.to_string(),
+                )
+                .secret(),
+            );
         }
         if let Some(value) = &card.expiry {
             rows.push(DetailRow::new(
@@ -195,6 +198,26 @@ pub fn rows(detail: &VaultItemDetail) -> Vec<DetailRow> {
                 DetailRow::new(
                     "identity-ssn",
                     t!("detail.ssn").to_string(),
+                    value.to_string(),
+                )
+                .secret(),
+            );
+        }
+        if let Some(value) = &identity.passport_number {
+            rows.push(
+                DetailRow::new(
+                    "identity-passport",
+                    t!("detail.passport_number").to_string(),
+                    value.to_string(),
+                )
+                .secret(),
+            );
+        }
+        if let Some(value) = &identity.license_number {
+            rows.push(
+                DetailRow::new(
+                    "identity-license",
+                    t!("detail.license_number").to_string(),
                     value.to_string(),
                 )
                 .secret(),
@@ -323,6 +346,7 @@ mod tests {
             kind: ItemKind::Login,
             can_edit: true,
             can_delete: true,
+            view_password: true,
             favorite: false,
             folder_id: None,
             username: Some("octocat".into()),
@@ -381,6 +405,7 @@ mod tests {
         value.password = None;
         value.fields.clear();
         value.card = Some(kura_core::CardDetail {
+            number: Some(Zeroizing::new("4111111111111111".into())),
             code: Some(Zeroizing::new("999".into())),
             ..Default::default()
         });
@@ -395,7 +420,7 @@ mod tests {
             .filter(|row| row.secret)
             .map(|row| row.value.as_str())
             .collect();
-        assert_eq!(secret_values, vec!["999", "KEY"]);
+        assert_eq!(secret_values, vec!["4111111111111111", "999", "KEY"]);
     }
 
     #[test]

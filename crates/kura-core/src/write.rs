@@ -29,6 +29,9 @@ pub struct LoginDraft {
     pub folder_id: Option<String>,
     pub favorite: bool,
     pub fields: Vec<LoginFieldDraft>,
+    /// Whether the form was opened with the password and TOTP seed visible.
+    /// A form opened hidden must never write those empty fields back.
+    pub secrets_viewable: bool,
 }
 
 impl Default for LoginDraft {
@@ -43,6 +46,7 @@ impl Default for LoginDraft {
             folder_id: None,
             favorite: false,
             fields: Vec::new(),
+            secrets_viewable: true,
         }
     }
 }
@@ -145,11 +149,7 @@ pub struct LoginEditor {
 }
 
 pub(crate) fn editor_from_view(mut view: CipherView) -> Result<LoginEditor, CoreError> {
-    if view.r#type != CipherType::Login
-        || view.partial
-        || view.deleted_date.is_some()
-        || !view.edit
-        || view.reprompt != CipherRepromptType::None
+    if view.r#type != CipherType::Login || view.partial || view.deleted_date.is_some() || !view.edit
     {
         return Err(CoreError::NotEditable);
     }
@@ -158,6 +158,7 @@ pub(crate) fn editor_from_view(mut view: CipherView) -> Result<LoginEditor, Core
         .map(|id| id.to_string())
         .ok_or(CoreError::NotEditable)?;
     let revision = revision_text(&view);
+    let secrets_viewable = view.view_password;
     let login = view.login.take().ok_or(CoreError::NotEditable)?;
     let uris = login
         .uris
@@ -177,6 +178,9 @@ pub(crate) fn editor_from_view(mut view: CipherView) -> Result<LoginEditor, Core
         .into_iter()
         .enumerate()
         .filter_map(|(source, field)| {
+            if !secrets_viewable && field.r#type == FieldType::Hidden {
+                return None;
+            }
             let kind = LoginFieldKind::from_sdk(field.r#type)?;
             let name = field.name.unwrap_or_default();
             let value = field.value.unwrap_or_default();
@@ -198,13 +202,19 @@ pub(crate) fn editor_from_view(mut view: CipherView) -> Result<LoginEditor, Core
         draft: LoginDraft {
             name: view.name,
             username: login.username.unwrap_or_default(),
-            password: Zeroizing::new(login.password.unwrap_or_default()),
-            totp: Zeroizing::new(login.totp.unwrap_or_default()),
+            password: Zeroizing::new(
+                login
+                    .password
+                    .filter(|_| secrets_viewable)
+                    .unwrap_or_default(),
+            ),
+            totp: Zeroizing::new(login.totp.filter(|_| secrets_viewable).unwrap_or_default()),
             uris,
             notes: Zeroizing::new(view.notes.unwrap_or_default()),
             folder_id: view.folder_id.map(|id| id.to_string()),
             favorite: view.favorite,
             fields,
+            secrets_viewable,
         },
     })
 }
@@ -241,16 +251,19 @@ pub(crate) fn build_edit_request(
     mut view: CipherView,
     draft: &LoginDraft,
 ) -> Result<CipherEditRequest, CoreError> {
-    if view.r#type != CipherType::Login
-        || view.partial
-        || view.deleted_date.is_some()
-        || !view.edit
-        || view.reprompt != CipherRepromptType::None
+    if view.r#type != CipherType::Login || view.partial || view.deleted_date.is_some() || !view.edit
     {
         return Err(CoreError::NotEditable);
     }
+    // The form had the secrets, but the fresh view says they are hidden now.
+    // Skipping them would drop the user's edit while reporting a successful
+    // save, so refuse the save and let the user reopen the item.
+    if draft.secrets_viewable && !view.view_password {
+        return Err(CoreError::NotEditable);
+    }
+    let secrets_viewable = can_write_secrets(&view, draft);
     let original_fields = view.fields.take().unwrap_or_default();
-    let merged_fields = merge_fields(original_fields, &draft.fields)?;
+    let merged_fields = merge_fields(original_fields, &draft.fields, secrets_viewable)?;
 
     view.name = draft_name(draft)?;
     view.notes = present(&draft.notes);
@@ -260,16 +273,25 @@ pub(crate) fn build_edit_request(
 
     let login = view.login.as_mut().ok_or(CoreError::NotEditable)?;
     login.username = present(&draft.username);
-    login.password = present_raw(&draft.password);
-    login.totp = present_trimmed(&draft.totp);
+    if secrets_viewable {
+        login.password = present_raw(&draft.password);
+        login.totp = present_trimmed(&draft.totp);
+    }
     login.uris = Some(uri_views(draft));
     login.generate_checksums();
 
     CipherEditRequest::try_from(view).map_err(|_| CoreError::Internal("build the edit request"))
 }
 
+fn can_write_secrets(view: &CipherView, draft: &LoginDraft) -> bool {
+    view.view_password && draft.secrets_viewable
+}
+
 /// Whether the draft would leave every form-owned field exactly as it is.
 pub(crate) fn draft_is_unchanged(view: &CipherView, draft: &LoginDraft) -> bool {
+    if draft.secrets_viewable && !view.view_password {
+        return false;
+    }
     if view.name.trim() != draft.name.trim()
         || view.favorite != draft.favorite
         || view.folder_id.map(|id| id.to_string()) != normalized_folder(draft)
@@ -281,15 +303,16 @@ pub(crate) fn draft_is_unchanged(view: &CipherView, draft: &LoginDraft) -> bool 
         return false;
     };
     if present(login.username.as_deref().unwrap_or_default()) != present(&draft.username)
-        || present_raw(login.password.as_deref().unwrap_or_default())
-            != present_raw(&draft.password)
-        || present_trimmed(login.totp.as_deref().unwrap_or_default())
-            != present_trimmed(&draft.totp)
+        || (can_write_secrets(view, draft)
+            && (present_raw(login.password.as_deref().unwrap_or_default())
+                != present_raw(&draft.password)
+                || present_trimmed(login.totp.as_deref().unwrap_or_default())
+                    != present_trimmed(&draft.totp)))
         || !uris_unchanged(login, draft)
     {
         return false;
     }
-    fields_unchanged(view, draft)
+    fields_unchanged(view, draft, can_write_secrets(view, draft))
 }
 
 fn draft_name(draft: &LoginDraft) -> Result<String, CoreError> {
@@ -418,16 +441,23 @@ fn represented(field: &FieldView) -> bool {
 fn merge_fields(
     mut original: Vec<FieldView>,
     drafts: &[LoginFieldDraft],
+    secrets_viewable: bool,
 ) -> Result<Vec<FieldView>, CoreError> {
     let represented_indices: HashSet<usize> = original
         .iter()
         .enumerate()
-        .filter_map(|(ix, field)| represented(field).then_some(ix))
+        .filter_map(|(ix, field)| {
+            (represented(field) && (secrets_viewable || field.r#type != FieldType::Hidden))
+                .then_some(ix)
+        })
         .collect();
     let mut used = HashSet::new();
     let mut additions = Vec::new();
 
     for draft in drafts {
+        if !secrets_viewable && draft.kind == LoginFieldKind::Hidden {
+            continue;
+        }
         let Some(field) = field_from_draft(draft) else {
             continue;
         };
@@ -452,16 +482,22 @@ fn merge_fields(
     Ok(fields)
 }
 
-fn fields_unchanged(view: &CipherView, draft: &LoginDraft) -> bool {
+fn fields_unchanged(view: &CipherView, draft: &LoginDraft, secrets_viewable: bool) -> bool {
     let original = view.fields.as_deref().unwrap_or_default();
     let represented_indices: HashSet<usize> = original
         .iter()
         .enumerate()
-        .filter_map(|(ix, field)| represented(field).then_some(ix))
+        .filter_map(|(ix, field)| {
+            (represented(field) && (secrets_viewable || field.r#type != FieldType::Hidden))
+                .then_some(ix)
+        })
         .collect();
     let mut used = HashSet::new();
 
     for draft in &draft.fields {
+        if !secrets_viewable && draft.kind == LoginFieldKind::Hidden {
+            continue;
+        }
         if field_from_draft(draft).is_none() {
             continue;
         }
@@ -561,6 +597,12 @@ mod tests {
         build_edit_request(view, draft).expect("the request is valid")
     }
 
+    fn unviewable_view() -> CipherView {
+        let mut view = rich_view();
+        view.view_password = false;
+        view
+    }
+
     fn differences(left: &Value, right: &Value, path: &str, out: &mut Vec<String>) {
         match (left, right) {
             (Value::Object(left), Value::Object(right)) => {
@@ -621,6 +663,72 @@ mod tests {
         assert_eq!(request.fields.len(), 4);
         assert_eq!(request.fields[3].r#type, FieldType::Linked);
         assert!(request.fields[3].linked_id.is_some());
+    }
+
+    #[test]
+    fn hidden_passwords_are_not_loaded_into_the_editor_and_survive_a_save() {
+        let view = unviewable_view();
+        let editor = editor_from_view(view.clone()).expect("the fixture is editable");
+        assert!(!editor.draft.secrets_viewable);
+        assert!(editor.draft.password.is_empty());
+        assert!(editor.draft.totp.is_empty());
+        // The hidden PIN and the linked field are not handed to the form.
+        assert_eq!(editor.draft.fields.len(), 2);
+        assert!(draft_is_unchanged(&view, &editor.draft));
+
+        let mut draft = editor.draft.clone();
+        *draft.notes = "changed".into();
+        let request = request(view, &draft);
+        let CipherViewType::Login(login) = request.r#type else {
+            panic!("the request stays a login");
+        };
+        assert_eq!(login.password.as_deref(), Some("hunter2"));
+        assert_eq!(login.totp.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert!(request.fields.iter().any(|field| {
+            field.name.as_deref() == Some("PIN") && field.value.as_deref() == Some("1234")
+        }));
+        assert!(
+            request
+                .fields
+                .iter()
+                .any(|field| field.r#type == FieldType::Linked)
+        );
+    }
+
+    #[test]
+    fn a_form_opened_hidden_cannot_erase_secrets_after_the_permission_changes() {
+        let hidden_view = unviewable_view();
+        let hidden_draft = draft(&hidden_view);
+        assert!(!hidden_draft.secrets_viewable);
+        assert!(hidden_draft.password.is_empty());
+
+        // The server now says the password is visible, but the open form never
+        // had it. Saving the form must not write the empty input back.
+        let view = rich_view();
+        assert!(view.view_password);
+        assert!(draft_is_unchanged(&view, &hidden_draft));
+        let request = request(view, &hidden_draft);
+        let CipherViewType::Login(login) = request.r#type else {
+            panic!("the request stays a login");
+        };
+        assert_eq!(login.password.as_deref(), Some("hunter2"));
+        assert_eq!(login.totp.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+    }
+
+    #[test]
+    fn a_form_opened_visible_refuses_to_save_after_the_permission_is_revoked() {
+        let view = rich_view();
+        let mut draft = draft(&view);
+        assert!(draft.secrets_viewable);
+        draft.password = Zeroizing::new("a new password".into());
+
+        // The organization revoked view_password while the form was open.
+        let hidden_view = unviewable_view();
+        assert!(!draft_is_unchanged(&hidden_view, &draft));
+        assert_eq!(
+            build_edit_request(hidden_view, &draft).err(),
+            Some(CoreError::NotEditable)
+        );
     }
 
     #[test]
@@ -866,7 +974,6 @@ mod tests {
             |view: &mut CipherView| view.deleted_date = Some(view.revision_date),
             |view: &mut CipherView| view.edit = false,
             |view: &mut CipherView| view.login = None,
-            |view: &mut CipherView| view.reprompt = CipherRepromptType::Password,
         ] {
             let mut view = rich_view();
             mutate(&mut view);
