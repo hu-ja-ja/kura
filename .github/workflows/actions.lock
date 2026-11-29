@@ -5,7 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
-        - 'jdx/mise-action@v5.3.0'
+        - 'jdx/mise-action@v5.4.0'
         - 'jdx/mr-boxington-action@v1.7.4'
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
@@ -15,7 +15,7 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'actions/upload-pages-artifact@v5.0.0'
         - 'infisical/secrets-action@v1.0.18'
-        - 'jdx/mise-action@v5.3.0'
+        - 'jdx/mise-action@v5.4.0'
 dependencies:
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
@@ -59,9 +59,9 @@ dependencies:
         commit: 'sha1-d2e351f16c6ca20d17c85e6c992e04bdeb64e87d'
         owner_id: 107880645
         repo_id: 795503506
-    'jdx/mise-action@v5.3.0':
-        ref: 'v5.3.0'
-        commit: 'sha1-924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
+    'jdx/mise-action@v5.4.0':
+        ref: 'v5.4.0'
+        commit: 'sha1-3277a0f272901982804abc53abd93520db809be4'
         owner_id: 216188
         repo_id: 738284564
     'jdx/mr-boxington-action@v1.7.4':
