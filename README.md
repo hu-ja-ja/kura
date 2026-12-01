@@ -81,7 +81,7 @@ mise run build    # release build
 mise run package  # Inno Setup installer
 ```
 
-`mise run package` needs Inno Setup 7.1.0; `mise run install-inno` installs it silently. It
+`mise run package` needs Inno Setup 7.1.1; `mise run install-inno` installs it silently. It
 writes `dist/Kura-<version>-setup.exe` with its SHA-256 file. Run `cargo test` for the
 workspace tests, `mise run test:live` for the local Vaultwarden write checks,
 `mise run test:mutants` for the write-path mutation pass, `mise run audit` to audit

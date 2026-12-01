@@ -80,7 +80,7 @@ mise run build    # リリースビルド
 mise run package  # Inno Setupのインストーラ
 ```
 
-`mise run package`はInno Setup 7.1.0を使い、`dist/Kura-<version>-setup.exe`とSHA-256ファイルを出力します。`mise run install-inno`でInno Setupをサイレントにインストールできます。
+`mise run package`はInno Setup 7.1.1を使い、`dist/Kura-<version>-setup.exe`とSHA-256ファイルを出力します。`mise run install-inno`でInno Setupをサイレントにインストールできます。
 
 テストは`cargo test`、ローカルVaultwardenへの書き込み確認は`mise run test:live`、書き込み経路のmutationテストは`mise run test:mutants`、依存の脆弱性監査は`mise run audit`、同梱ライセンス一覧の再生成は`mise run licenses`で実行します。
 

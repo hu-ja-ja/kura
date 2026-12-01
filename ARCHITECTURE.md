@@ -586,7 +586,7 @@ Two layers, one responsibility each:
 The feed is [manifest.json](https://hu-ja-ja.github.io/kura/manifest.json).
 The signing key comes from `ED25519_PUBLIC_KEY`; without it a development key
 is used and a release build refuses to update itself. The installer is
-[Inno Setup](https://jrsoftware.org/isinfo.php) 7.1.0, per-user, and unsigned.
+[Inno Setup](https://jrsoftware.org/isinfo.php) 7.1.1, per-user, and unsigned.
 
 Release tasks live in `mise.toml`: `mise run package` builds the installer,
 `mise run release` creates a draft release, and `mise run licenses` regenerates
