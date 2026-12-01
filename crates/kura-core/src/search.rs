@@ -68,6 +68,8 @@ mod tests {
             kind: ItemKind::Login,
             favorite: false,
             folder_id: None,
+            can_copy_password: true,
+            reprompt: false,
         }
     }
 

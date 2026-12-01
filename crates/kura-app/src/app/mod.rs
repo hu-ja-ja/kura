@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState, OtpEvent, OtpState, TextareaState};
@@ -12,7 +13,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use kura_core::{
-    CoreError, TwoFactorChallenge, TwoFactorMethod, VaultFilter, VaultItemDetail, VaultSnapshot,
+    CoreError, GeneratorError, LoginFieldDraft, LoginFieldKind, TwoFactorChallenge,
+    TwoFactorMethod, UriMatch, VaultFilter, VaultItemDetail, VaultSnapshot,
 };
 use rust_i18n::t;
 use zeroize::Zeroizing;
@@ -28,7 +30,10 @@ use crate::settings::{Settings, ThemeChoice};
 #[cfg(debug_assertions)]
 pub(crate) mod demo;
 mod detail_view;
+mod editor_view;
+mod generator_view;
 mod login;
+mod reprompt_view;
 mod settings_view;
 #[cfg(test)]
 mod ui_test;
@@ -42,11 +47,16 @@ enum Page {
 /// A problem shown in the UI.
 pub(super) enum Problem {
     MissingInput,
+    MissingReprompt,
     Core(CoreError),
+    Generator(GeneratorError),
 }
 const NOTICE_TIME: Duration = Duration::from_secs(2);
 const ERROR_NOTICE_TIME: Duration = Duration::from_secs(6);
 const TOTP_RETRY_SECS: u32 = 5;
+/// Write generations stay unique across a recreated window, so a late answer
+/// cannot close a form opened in the new one.
+static NEXT_WRITE_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub(super) type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// The confirmation for "forget the saved login". `reset_settings` is the
@@ -81,6 +91,79 @@ struct DetailPane {
     focus: FocusHandle,
 }
 
+/// One URI row while the form is open. The entity owns the typed value.
+struct EditorUri {
+    uri: Entity<InputState>,
+    match_type: Option<UriMatch>,
+}
+
+/// One editable custom field. `base` keeps the source position of an existing
+/// field so Linked fields and their order survive the round trip.
+struct EditorField {
+    name: Entity<InputState>,
+    value: Entity<InputState>,
+    kind: LoginFieldKind,
+    base: Option<LoginFieldDraft>,
+}
+
+/// The add/edit form. It owns every input so closing or locking drops the
+/// draft, including the TOTP seed.
+struct EditorPane {
+    id: Option<String>,
+    revision: Option<String>,
+    generation: u64,
+    loading: bool,
+    saving: bool,
+    secrets_viewable: bool,
+    problem: Option<Problem>,
+    name: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    totp: Entity<InputState>,
+    notes: Entity<TextareaState>,
+    uris: Vec<EditorUri>,
+    fields: Vec<EditorField>,
+    folder_id: Option<String>,
+    favorite: bool,
+    focus: FocusHandle,
+    _name_subscription: Subscription,
+}
+
+/// The generator dialog. `from_editor` decides whether the primary action
+/// fills the open password field or copies the value.
+struct GeneratorPane {
+    from_editor: bool,
+    value: Zeroizing<String>,
+    problem: Option<Problem>,
+    focus: FocusHandle,
+}
+
+/// The confirmation shown before moving an item to the trash.
+struct DeleteConfirm {
+    id: String,
+    generation: u64,
+    busy: bool,
+    problem: Option<Problem>,
+    focus: FocusHandle,
+}
+
+/// What to do after the master password answered a reprompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepromptAction {
+    OpenDetail,
+    CopyPassword,
+}
+
+/// The master-password prompt for one item.
+struct RepromptPane {
+    id: String,
+    name: String,
+    action: RepromptAction,
+    busy: bool,
+    problem: Option<Problem>,
+    focus: FocusHandle,
+}
+
 impl DetailPane {
     fn clear(&mut self) {
         self.item = None;
@@ -107,6 +190,7 @@ pub struct Root {
     server_url: Entity<InputState>,
     email: Entity<InputState>,
     password: Entity<InputState>,
+    reprompt_password: Entity<InputState>,
     search: Entity<InputState>,
     otp: Entity<OtpState>,
     list: Entity<ListState<VaultDelegate>>,
@@ -135,6 +219,13 @@ pub struct Root {
     capture_unavailable: bool,
     /// The open detail dialog and its derived state.
     detail: DetailPane,
+    /// The open add/edit form and the trash confirmation.
+    editor: Option<EditorPane>,
+    generator: Option<GeneratorPane>,
+    delete_confirm: Option<DeleteConfirm>,
+    reprompt: Option<RepromptPane>,
+    /// A copy that may use the reprompt answer only once.
+    reprompt_copy_once: Option<String>,
     notice: Notice,
     challenge: Option<TwoFactorChallenge>,
     method: Option<TwoFactorMethod>,
@@ -193,6 +284,7 @@ impl Root {
             email.update(cx, |input, cx| input.set_value(saved, window, cx));
         }
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let reprompt_password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("vault.search")));
         let otp = cx.new(|cx| OtpState::new(6, window, cx));
         let notes = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 500));
@@ -227,6 +319,15 @@ impl Root {
             |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.refresh_sign_in_server(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &reprompt_password,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_reprompt(cx);
                 }
             },
         ));
@@ -319,6 +420,7 @@ impl Root {
             server_url,
             email,
             password,
+            reprompt_password,
             search,
             otp,
             list,
@@ -347,6 +449,11 @@ impl Root {
                 notes,
                 focus: modal_focus,
             },
+            editor: None,
+            generator: None,
+            delete_confirm: None,
+            reprompt: None,
+            reprompt_copy_once: None,
             notice: Notice::default(),
             challenge: None,
             method: None,
@@ -511,6 +618,13 @@ impl Root {
             }
             Event::DetailFailed { id, err } => {
                 if self.detail.selected_id.as_deref() == Some(id.as_str()) {
+                    if err == CoreError::RepromptRequired {
+                        // The item became protected while it was open. Close
+                        // the detail and ask before showing it again.
+                        self.forget_detail(None, cx);
+                        self.open_reprompt(id, RepromptAction::OpenDetail, None, cx);
+                        return;
+                    }
                     self.detail.loading = false;
                     let not_found = err == CoreError::NotFound;
                     self.detail.problem = Some(Problem::Core(err));
@@ -528,16 +642,149 @@ impl Root {
                     }
                 }
             }
-            Event::PasswordCopied(result) => {
+            Event::Editor { editor, generation } => {
+                let Some(pane) = self.editor.take() else {
+                    return;
+                };
+                if pane.id.as_deref() != Some(editor.id.as_str())
+                    || pane.generation != generation
+                    || !pane.loading
+                {
+                    self.editor = Some(pane);
+                    return;
+                }
+                let loaded = self.in_window(None, cx, move |window, cx| {
+                    let mut pane = pane;
+                    pane.load(*editor, window, cx);
+                    pane
+                });
+                self.editor = loaded;
+            }
+            Event::EditorFailed {
+                id,
+                generation,
+                err,
+            } => {
+                if self.editor.as_ref().is_some_and(|pane| {
+                    pane.loading
+                        && pane.generation == generation
+                        && pane.id.as_deref() == Some(id.as_str())
+                }) {
+                    self.editor = None;
+                    if err == CoreError::RepromptRequired {
+                        self.open_reprompt(id, RepromptAction::OpenDetail, None, cx);
+                        return;
+                    }
+                    let problem = Problem::Core(err);
+                    self.show_notice(problem_text(Some(&problem)), true, cx);
+                }
+            }
+            Event::Saved(generation) => {
+                if self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|pane| pane.generation == generation)
+                {
+                    self.editor = None;
+                    self.focus_after_modal(None, cx);
+                    self.show_notice(t!("editor.saved").to_string(), false, cx);
+                }
+            }
+            Event::Deleted(generation) => {
+                if self
+                    .delete_confirm
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.generation == generation)
+                {
+                    self.delete_confirm = None;
+                    self.forget_detail(None, cx);
+                    self.focus_after_modal(None, cx);
+                    self.show_notice(t!("editor.deleted").to_string(), false, cx);
+                }
+            }
+            Event::WriteFailed { generation, err } => {
+                let needs_reprompt = err == CoreError::RepromptRequired;
+                let mut reprompt_id = None;
+                if let Some(pane) = self.editor.as_mut()
+                    && pane.generation == generation
+                {
+                    pane.saving = false;
+                    if needs_reprompt {
+                        reprompt_id = pane.id.clone();
+                    }
+                    pane.problem = Some(Problem::Core(err));
+                } else if let Some(dialog) = self.delete_confirm.as_mut()
+                    && dialog.generation == generation
+                {
+                    dialog.busy = false;
+                    if needs_reprompt {
+                        reprompt_id = Some(dialog.id.clone());
+                    }
+                    dialog.problem = Some(Problem::Core(err));
+                }
+                if let Some(id) = reprompt_id {
+                    // The item became reprompt-protected while the form was
+                    // open. The form cannot answer it, so close it and ask.
+                    self.editor = None;
+                    self.delete_confirm = None;
+                    self.open_reprompt(id, RepromptAction::OpenDetail, None, cx);
+                    self.show_notice(t!("editor.reprompt_closed").to_string(), true, cx);
+                }
+            }
+            Event::PasswordCopied { id, result } => {
                 if self.page == Page::Vault {
+                    let clears_reprompt = self.reprompt_copy_once.as_deref() == Some(id.as_str())
+                        && result != Err(CoreError::RepromptRequired);
                     match result {
-                        Ok(password) => self.copy_value(&password, cx),
+                        Ok(password) => {
+                            self.copy_value(&password, cx);
+                        }
+                        Err(CoreError::RepromptRequired) => {
+                            self.open_reprompt(id.clone(), RepromptAction::CopyPassword, None, cx);
+                        }
                         Err(err) => {
                             let problem = Problem::Core(err);
                             self.show_notice(problem_text(Some(&problem)), true, cx);
                         }
                     }
+                    if clears_reprompt {
+                        self.reprompt_copy_once = None;
+                        self.backend.send(Command::ForgetReprompt { id });
+                    }
                 }
+            }
+            Event::RepromptVerified { id } => {
+                let Some(pane) = self.reprompt.take() else {
+                    return;
+                };
+                if pane.id != id {
+                    self.reprompt = Some(pane);
+                    return;
+                }
+                let action = pane.action;
+                let input = self.reprompt_password.clone();
+                self.in_window(None, cx, move |window, cx| {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                });
+                self.run_reprompt_action(id, action, cx);
+            }
+            Event::RepromptFailed { id, err } => {
+                let Some(pane) = self.reprompt.as_mut() else {
+                    return;
+                };
+                if pane.id != id {
+                    return;
+                }
+                pane.busy = false;
+                pane.problem = Some(Problem::Core(err));
+                let input = self.reprompt_password.clone();
+                self.in_window(None, cx, move |window, cx| {
+                    input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus_handle(cx).focus(window, cx);
+                    });
+                });
+                cx.notify();
             }
             Event::SessionNotSaved => {
                 self.show_notice(t!("error.session_not_saved").to_string(), true, cx);
@@ -555,9 +802,15 @@ impl Root {
             }
             Event::TotpFailed { id, err } => {
                 if self.detail.selected_id.as_deref() == Some(id.as_str()) {
-                    let no_totp = err == CoreError::NoTotp;
+                    let stop = matches!(
+                        err,
+                        CoreError::NoTotp
+                            | CoreError::PasswordNotViewable
+                            | CoreError::RepromptRequired
+                            | CoreError::NotFound
+                    );
                     self.detail.problem = Some(Problem::Core(err));
-                    if no_totp {
+                    if stop {
                         if let Some(detail) = self.detail.item.as_mut() {
                             detail.totp = None;
                         }
@@ -671,12 +924,154 @@ impl Root {
         {
             return;
         }
-        self.forget_detail(Some(window), cx);
+        let Some(reprompt) = self
+            .snapshot
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.reprompt)
+        else {
+            return;
+        };
+        if reprompt {
+            self.open_reprompt(id, RepromptAction::OpenDetail, Some(window), cx);
+        } else {
+            self.show_detail(id, Some(window), cx);
+        }
+    }
+
+    fn show_detail(&mut self, id: String, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if !self.snapshot.items.iter().any(|item| item.id == id) {
+            return;
+        }
+        // Reopening the item that just failed must not throw away the reprompt
+        // answer that was just checked for it.
+        if self.detail.selected_id.as_deref() == Some(id.as_str()) {
+            self.detail.selected_id = None;
+        }
+        self.forget_detail(window.as_deref_mut(), cx);
         self.detail.selected_id = Some(id.clone());
         self.request_detail(id);
         let focus = self.detail.focus.clone();
-        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        self.in_window(window, cx, move |window, cx| focus.focus(window, cx));
         cx.notify();
+    }
+
+    fn open_reprompt(
+        &mut self,
+        id: String,
+        action: RepromptAction,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Vault {
+            return;
+        }
+        let Some(name) = self
+            .snapshot
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.name.clone())
+        else {
+            return;
+        };
+        self.clear_pending_copy(Some(&id));
+        // A new prompt always starts from a clean answer, even if this window
+        // already had one for the item. Cached secrets must close with it.
+        if self.detail.selected_id.as_deref() == Some(id.as_str()) {
+            self.forget_detail(window.as_deref_mut(), cx);
+        } else {
+            self.backend
+                .send(Command::ForgetReprompt { id: id.clone() });
+        }
+        self.clear_reprompt(window.as_deref_mut(), cx);
+        let focus = self.reprompt_password.read(cx).focus_handle(cx);
+        self.reprompt = Some(RepromptPane {
+            id,
+            name,
+            action,
+            busy: false,
+            problem: None,
+            focus,
+        });
+        let input = self.reprompt_password.clone();
+        self.in_window(window, cx, move |window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus_handle(cx).focus(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    fn clear_reprompt(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(pane) = self.reprompt.take() {
+            // A verification may still be in flight. Do not let a cancelled
+            // prompt answer the item later.
+            self.backend.send(Command::ForgetReprompt { id: pane.id });
+            let input = self.reprompt_password.clone();
+            self.in_window(window, cx, move |window, cx| {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            });
+        }
+    }
+
+    /// Drop the one-shot copy answer. `keep` is the item that is already using
+    /// it for its detail, so only the flag is cleared for that item.
+    fn clear_pending_copy(&mut self, keep: Option<&str>) {
+        if let Some(old) = self.reprompt_copy_once.take()
+            && keep != Some(old.as_str())
+        {
+            self.backend.send(Command::ForgetReprompt { id: old });
+        }
+    }
+
+    fn close_reprompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reprompt.as_ref().is_some_and(|pane| pane.busy) {
+            return;
+        }
+        self.clear_reprompt(Some(window), cx);
+        self.focus_after_modal(Some(window), cx);
+        cx.notify();
+    }
+
+    fn submit_reprompt(&mut self, cx: &mut Context<Self>) {
+        let Some(pane) = self.reprompt.as_mut() else {
+            return;
+        };
+        if pane.busy {
+            return;
+        }
+        let password = Zeroizing::new(self.reprompt_password.read(cx).value().to_string());
+        if password.is_empty() {
+            pane.problem = Some(Problem::MissingReprompt);
+            cx.notify();
+            return;
+        }
+        pane.busy = true;
+        pane.problem = None;
+        let id = pane.id.clone();
+        self.backend.send(Command::VerifyReprompt { id, password });
+        cx.notify();
+    }
+
+    fn run_reprompt_action(&mut self, id: String, action: RepromptAction, cx: &mut Context<Self>) {
+        if self.page != Page::Vault {
+            return;
+        }
+        match action {
+            RepromptAction::OpenDetail => {
+                // A pending copy for this same item stays one-shot, but the
+                // detail uses the answer that was just checked.
+                self.clear_pending_copy(Some(&id));
+                self.show_detail(id, None, cx);
+            }
+            RepromptAction::CopyPassword => {
+                self.reprompt_copy_once = Some(id.clone());
+                self.backend.send(Command::CopyPassword { id });
+            }
+        }
     }
 
     fn request_detail(&mut self, id: String) {
@@ -689,6 +1084,9 @@ impl Root {
 
     /// Drop the decrypted item and everything derived from it.
     fn forget_detail(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(id) = self.detail.selected_id.clone() {
+            self.backend.send(Command::ForgetReprompt { id });
+        }
         self.detail.clear();
         self.notice.text = None;
         self.notice.error = false;
@@ -728,6 +1126,11 @@ impl Root {
         self.confirm_server = None;
         self.filter = VaultFilter::All;
         self.snapshot = Arc::new(VaultSnapshot::default());
+        self.editor = None;
+        self.generator = None;
+        self.delete_confirm = None;
+        self.reprompt_copy_once = None;
+        self.clear_reprompt(window.as_deref_mut(), cx);
         self.forget_detail(window.as_deref_mut(), cx);
         self.clipboard
             .update(cx, |clipboard, cx| clipboard.clear(cx));
@@ -755,10 +1158,11 @@ impl Root {
     }
 
     /// Put a value on the clipboard and wipe it again after the configured
-    /// delay, unless something else replaces it by then.
-    fn copy_value(&mut self, value: &str, cx: &mut Context<Self>) {
+    /// delay, unless something else replaces it by then. Returns whether the
+    /// clipboard took the value.
+    fn copy_value(&mut self, value: &str, cx: &mut Context<Self>) -> bool {
         if value.is_empty() {
-            return;
+            return false;
         }
         let timeout = self.settings.clipboard_clear();
         let seconds = self.settings.clipboard_seconds();
@@ -775,6 +1179,7 @@ impl Root {
             log::warn!("the clipboard could not be written");
             self.show_notice(t!("detail.copy_failed").to_string(), true, cx);
         }
+        copied
     }
 
     fn show_notice(&mut self, text: String, error: bool, cx: &mut Context<Self>) {
@@ -807,6 +1212,9 @@ impl Root {
     }
 
     fn copy_item_password(&mut self, id: String) {
+        if self.reprompt_copy_once.as_deref() == Some(id.as_str()) {
+            return;
+        }
         self.backend.send(Command::CopyPassword { id });
     }
 
@@ -1246,6 +1654,20 @@ impl Root {
             // the busy flag so a hidden window is usable when it returns.
             self.backend.cancel();
             self.reset_to_login(Some(window), cx);
+        } else {
+            // A reprompt answer is deliberately transient. Do not keep the
+            // typed master password in a hidden window.
+            let copy_id = self.reprompt_copy_once.take();
+            self.clear_reprompt(Some(window), cx);
+            if let Some(id) = copy_id {
+                self.backend.send(Command::ForgetReprompt { id });
+            }
+            if self.settings.destroy_on_hide
+                && let Some(id) = self.detail.selected_id.clone()
+            {
+                // The open detail is about to be dropped with the window.
+                self.backend.send(Command::ForgetReprompt { id });
+            }
         }
         if self.settings.destroy_on_hide {
             window.defer(cx, |window, _| window.remove_window());
@@ -1271,6 +1693,22 @@ impl Render for Root {
             .then(|| self.render_settings(window, cx).into_any_element());
         let forget_login = (self.settings_open && self.forget_login.is_some())
             .then(|| self.render_forget_login(window, cx).into_any_element());
+        let editor = self
+            .editor
+            .is_some()
+            .then(|| self.render_editor(window, cx).into_any_element());
+        let generator = self
+            .generator
+            .is_some()
+            .then(|| self.render_generator(window, cx).into_any_element());
+        let delete = self
+            .delete_confirm
+            .is_some()
+            .then(|| self.render_delete_confirm(cx).into_any_element());
+        let reprompt = self
+            .reprompt
+            .is_some()
+            .then(|| self.render_reprompt(window, cx).into_any_element());
         let notice = self.notice.text.clone();
         let notice_color = if self.notice.error {
             cx.theme().danger
@@ -1290,6 +1728,10 @@ impl Render for Root {
             .when_some(modal, |this, modal| this.child(modal))
             .when_some(settings, |this, settings| this.child(settings))
             .when_some(forget_login, |this, forget_login| this.child(forget_login))
+            .when_some(editor, |this, editor| this.child(editor))
+            .when_some(generator, |this, generator| this.child(generator))
+            .when_some(delete, |this, delete| this.child(delete))
+            .when_some(reprompt, |this, reprompt| this.child(reprompt))
             .when_some(notice, |this, notice| {
                 this.child(
                     div()
@@ -1356,10 +1798,45 @@ fn handle_keystroke(
         return;
     }
 
+    if this.reprompt.is_some() {
+        if keystroke.key == "escape" {
+            cx.stop_propagation();
+            this.close_reprompt(window, cx);
+        } else if keystroke.key == "enter" {
+            cx.stop_propagation();
+            this.submit_reprompt(cx);
+        }
+        return;
+    }
+
+    if this.generator.is_some() {
+        if keystroke.key == "escape" {
+            cx.stop_propagation();
+            this.close_generator(Some(window), cx);
+        }
+        return;
+    }
+
     if this.forget_login.is_some() {
         if keystroke.key == "escape" {
             cx.stop_propagation();
             this.close_forget_login(window, cx);
+        }
+        return;
+    }
+
+    if this.delete_confirm.is_some() {
+        if keystroke.key == "escape" {
+            cx.stop_propagation();
+            this.close_delete_confirm(Some(window), cx);
+        }
+        return;
+    }
+
+    if this.editor.is_some() {
+        if keystroke.key == "escape" {
+            cx.stop_propagation();
+            this.close_editor(Some(window), cx);
         }
         return;
     }
@@ -1484,6 +1961,7 @@ pub(super) fn problem_text(problem: Option<&Problem>) -> String {
     match problem {
         None => String::new(),
         Some(Problem::MissingInput) => t!("error.missing_input").to_string(),
+        Some(Problem::MissingReprompt) => t!("error.missing_reprompt").to_string(),
         Some(Problem::Core(err)) => match err {
             CoreError::InvalidCredentials => t!("error.invalid_credentials").to_string(),
             CoreError::TwoFactorFailed => t!("error.two_factor_failed").to_string(),
@@ -1496,6 +1974,12 @@ pub(super) fn problem_text(problem: Option<&Problem>) -> String {
             CoreError::Timeout => t!("error.timeout").to_string(),
             CoreError::InvalidResponse => t!("error.invalid_response").to_string(),
             CoreError::NotFound => t!("error.not_found").to_string(),
+            CoreError::Conflict => t!("error.conflict").to_string(),
+            CoreError::NotEditable => t!("error.not_editable").to_string(),
+            CoreError::RepromptRequired => t!("error.reprompt_required").to_string(),
+            CoreError::PasswordNotViewable => t!("error.password_not_viewable").to_string(),
+            CoreError::InvalidMasterPassword => t!("error.invalid_master_password").to_string(),
+            CoreError::InvalidInput(_) => t!("error.invalid_input").to_string(),
             CoreError::NoTotp => t!("error.no_totp").to_string(),
             CoreError::NoPassword => t!("error.no_password").to_string(),
             CoreError::Server(message) => {
@@ -1505,6 +1989,10 @@ pub(super) fn problem_text(problem: Option<&Problem>) -> String {
             CoreError::InvalidUrl => t!("error.invalid_url").to_string(),
             CoreError::InsecureUrl => t!("error.insecure_url").to_string(),
             CoreError::Internal(_) => t!("error.internal").to_string(),
+        },
+        Some(Problem::Generator(err)) => match err {
+            GeneratorError::NoCharacterSet => t!("error.no_character_set").to_string(),
+            GeneratorError::InvalidOptions => t!("error.invalid_input").to_string(),
         },
     }
 }

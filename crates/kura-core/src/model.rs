@@ -6,7 +6,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bitwarden_vault::{
-    CipherListView, CipherListViewType, CipherType, CipherView, FieldType, generate_totp,
+    CipherListView, CipherListViewType, CipherRepromptType, CipherType, CipherView, FieldType,
+    generate_totp,
 };
 use url::Url;
 use zeroize::Zeroizing;
@@ -40,7 +41,8 @@ impl From<CipherType> for ItemKind {
 pub struct VaultItem {
     pub id: String,
     pub name: String,
-    /// Secondary line: the user name, or the first URI when there is none.
+    /// Secondary line: the user name or first URI for logins, the SDK subtitle
+    /// for the other item kinds.
     pub subtitle: String,
     /// Kept for search. Not a secret on its own, but treated like one.
     pub username: String,
@@ -53,6 +55,10 @@ pub struct VaultItem {
     pub kind: ItemKind,
     pub favorite: bool,
     pub folder_id: Option<String>,
+    /// Whether the organization allows reading or copying the password.
+    pub can_copy_password: bool,
+    /// The item needs the master password again before showing secrets.
+    pub reprompt: bool,
 }
 
 impl From<CipherListView> for VaultItem {
@@ -79,10 +85,14 @@ impl From<CipherListView> for VaultItem {
             | CipherListViewType::Passport => (ItemKind::Other, String::new(), Vec::new()),
         };
 
-        let subtitle = if username.is_empty() {
-            uris.first().cloned().unwrap_or_default()
+        let subtitle = if kind == ItemKind::Login {
+            if username.is_empty() {
+                uris.first().cloned().unwrap_or_default()
+            } else {
+                username.clone()
+            }
         } else {
-            username.clone()
+            view.subtitle.clone()
         };
 
         let mut search = view.name.to_lowercase();
@@ -101,6 +111,8 @@ impl From<CipherListView> for VaultItem {
             kind,
             favorite: view.favorite,
             folder_id: view.folder_id.map(|id| id.to_string()),
+            can_copy_password: kind == ItemKind::Login && view.view_password && !view.partial,
+            reprompt: view.reprompt != CipherRepromptType::None,
         }
     }
 }
@@ -153,6 +165,8 @@ pub struct IdentityDetail {
     pub username: Option<String>,
     pub address: Option<String>,
     pub ssn: Option<Zeroizing<String>>,
+    pub passport_number: Option<Zeroizing<String>>,
+    pub license_number: Option<Zeroizing<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -174,6 +188,12 @@ pub struct VaultItemDetail {
     pub id: String,
     pub name: String,
     pub kind: ItemKind,
+    /// A login the user may edit.
+    pub can_edit: bool,
+    /// A login the user may move to the trash.
+    pub can_delete: bool,
+    /// Whether the organization allows reading or copying secrets.
+    pub view_password: bool,
     pub favorite: bool,
     pub folder_id: Option<String>,
     pub username: Option<String>,
@@ -190,24 +210,42 @@ pub struct VaultItemDetail {
 
 impl From<CipherView> for VaultItemDetail {
     fn from(mut view: CipherView) -> Self {
+        let is_login = view.r#type == CipherType::Login
+            && view.login.is_some()
+            && !view.partial
+            && view.deleted_date.is_none();
+        let can_edit = is_login && view.edit;
+        let view_password = view.view_password;
+        let can_delete = is_login
+            && view
+                .permissions
+                .as_ref()
+                .map_or(view.edit, |permissions| permissions.delete);
         // Move the login fields out of the view. Cloning them would leave a
         // second, unzeroized copy of the password in the freed heap.
         let (username, password, uris, totp) = match view.login.take() {
-            Some(login) => (
-                non_empty(login.username),
-                non_empty(login.password).map(Zeroizing::new),
-                login
-                    .uris
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|uri| non_empty(uri.uri))
-                    .collect(),
-                login
+            Some(login) => {
+                let password = raw_non_empty(login.password)
+                    .filter(|_| view_password)
+                    .map(Zeroizing::new);
+                let totp = login
                     .totp
+                    .filter(|_| view_password)
                     .map(Zeroizing::new)
                     .as_deref()
-                    .and_then(|seed| totp_code(seed.as_str())),
-            ),
+                    .and_then(|seed| totp_code(seed.as_str()));
+                (
+                    non_empty(login.username),
+                    password,
+                    login
+                        .uris
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|uri| non_empty(uri.uri))
+                        .collect(),
+                    totp,
+                )
+            }
             None => (None, None, Vec::new(), None),
         };
 
@@ -250,6 +288,8 @@ impl From<CipherView> for VaultItemDetail {
                 ", ",
             ),
             ssn: non_empty(identity.ssn).map(Zeroizing::new),
+            passport_number: non_empty(identity.passport_number).map(Zeroizing::new),
+            license_number: non_empty(identity.license_number).map(Zeroizing::new),
         });
 
         let ssh_key = view.ssh_key.map(|key| SshKeyDetail {
@@ -263,6 +303,9 @@ impl From<CipherView> for VaultItemDetail {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|field| {
+                if !view_password && field.r#type == FieldType::Hidden {
+                    return None;
+                }
                 let name = field.name.unwrap_or_default();
                 let value = field.value.unwrap_or_default();
                 if name.trim().is_empty() && value.trim().is_empty() {
@@ -293,6 +336,9 @@ impl From<CipherView> for VaultItemDetail {
             id: view.id.map(|id| id.to_string()).unwrap_or_default(),
             name: view.name,
             kind: ItemKind::from(view.r#type),
+            can_edit,
+            can_delete,
+            view_password,
             favorite: view.favorite,
             folder_id: view.folder_id.map(|id| id.to_string()),
             username,
@@ -345,6 +391,10 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.trim().is_empty())
 }
 
+fn raw_non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
+}
+
 fn join(values: impl IntoIterator<Item = Option<String>>, separator: &str) -> Option<String> {
     let joined = values
         .into_iter()
@@ -359,6 +409,85 @@ fn join(values: impl IntoIterator<Item = Option<String>>, separator: &str) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn login_view() -> CipherView {
+        serde_json::from_value(serde_json::json!({
+            "id": "22222222-2222-2222-2222-222222222222",
+            "organizationId": null,
+            "folderId": null,
+            "collectionIds": [],
+            "key": null,
+            "name": "GitHub",
+            "notes": null,
+            "type": 1,
+            "login": { "username": "octocat", "password": "   " },
+            "favorite": false,
+            "reprompt": 0,
+            "organizationUseTotp": false,
+            "edit": true,
+            "viewPassword": true,
+            "creationDate": "2026-01-01T00:00:00Z",
+            "revisionDate": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn write_capabilities_follow_edit_and_delete_permissions() {
+        let view = login_view();
+        let detail = VaultItemDetail::from(view.clone());
+        assert!(detail.can_edit);
+        assert!(detail.can_delete);
+
+        // Reprompt is a read guard, not an edit permission.
+        let mut protected = view.clone();
+        protected.reprompt = CipherRepromptType::Password;
+        let detail = VaultItemDetail::from(protected);
+        assert!(detail.can_edit);
+        assert!(detail.can_delete);
+
+        let mut no_delete = view;
+        no_delete.edit = false;
+        no_delete.permissions = Some(
+            serde_json::from_value(serde_json::json!({
+                "delete": false,
+                "restore": false
+            }))
+            .unwrap(),
+        );
+        let detail = VaultItemDetail::from(no_delete);
+        assert!(!detail.can_edit);
+        assert!(!detail.can_delete);
+    }
+
+    #[test]
+    fn a_whitespace_only_password_is_not_treated_as_absent() {
+        let detail = VaultItemDetail::from(login_view());
+        assert_eq!(detail.password.as_deref().map(String::as_str), Some("   "));
+        assert!(detail.view_password);
+    }
+
+    #[test]
+    fn hidden_passwords_keep_secrets_out_of_the_detail() {
+        let mut view = login_view();
+        view.view_password = false;
+        view.login.as_mut().unwrap().totp = Some("JBSWY3DPEHPK3PXP".to_string());
+        view.fields = Some(
+            serde_json::from_value(serde_json::json!([
+                { "name": "PIN", "value": "1234", "type": 1 },
+                { "name": "Plain", "value": "text", "type": 0 }
+            ]))
+            .unwrap(),
+        );
+
+        let detail = VaultItemDetail::from(view);
+
+        assert!(!detail.view_password);
+        assert!(detail.password.is_none());
+        assert!(detail.totp.is_none());
+        assert_eq!(detail.fields.len(), 1);
+        assert_eq!(detail.fields[0].name, "Plain");
+    }
 
     #[test]
     fn opens_only_plain_web_urls() {
