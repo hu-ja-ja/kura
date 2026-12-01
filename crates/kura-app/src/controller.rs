@@ -393,7 +393,7 @@ pub(crate) fn window_hwnd(window: &Window) -> Option<isize> {
 
 fn update_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(640.), px(360.)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(640.), px(360.)), cx)),
         window_min_size: Some(size(px(520.), px(320.))),
         titlebar: Some(TitlebarOptions {
             title: Some(t!("update.title").to_string().into()),
@@ -418,7 +418,7 @@ fn window_options(settings: &Settings, cx: &App) -> WindowOptions {
         }
         Some((_, bounds, display)) => (WindowBounds::Windowed(bounds), Some(display)),
         None => (
-            WindowBounds::centered(size(INITIAL_WIDTH, INITIAL_HEIGHT), cx),
+            WindowBounds::centered(None, size(INITIAL_WIDTH, INITIAL_HEIGHT), cx),
             None,
         ),
     };
