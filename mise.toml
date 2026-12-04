@@ -1,9 +1,9 @@
 [tools]
 rust = { version = "1.100.1-x86_64-pc-windows-gnu", components = ["rustfmt", "clippy"], mr_boxington = true }
-mr-boxington = "1.31.0"
+mr-boxington = "v1.32.0"
 node = "26.14.0"
-infisical = "v0.45.15"
-shellcheck = "0.11.0"
+infisical = "v0.45.19"
+shellcheck = "0.12.0"
 jactionlint = "2.7.0"
 communique = { version = "1.10.0", workflow = "release.yml@refs/heads/main" }
 "aqua:rustsec/rustsec/cargo-audit" = "0.23.0"
@@ -49,7 +49,7 @@ run = "node --test packaging/changelog.test.ts"
 
 [tasks."test:live"]
 description = "Run the release-only Vaultwarden write tests"
-tools = { podman = { version = "6.2.0", os = ["windows"] } }
+tools = { podman = { version = "v6.2.1", os = ["windows"] } }
 run = "cargo test -p kura-core --lib live_ -- --ignored --test-threads=1"
 
 [tasks."test:mutants"]
