@@ -6,8 +6,8 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v2.0.1'
         - 'actions/checkout@v7.0.1'
-        - 'jdx/mise-action@v5.4.0'
-        - 'jdx/mr-boxington-action@v1.7.4'
+        - 'jdx/mise-action@v5.6.0'
+        - 'jdx/mr-boxington-action@v1.10.0'
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/configure-pages@v6.0.0'
@@ -16,7 +16,7 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'actions/upload-pages-artifact@v5.0.0'
         - 'infisical/secrets-action@v1.0.18'
-        - 'jdx/mise-action@v5.4.0'
+        - 'jdx/mise-action@v5.6.0'
 dependencies:
     'actions-rust-lang/setup-rust-toolchain@v2.0.1':
         ref: 'v2.0.1'
@@ -67,14 +67,14 @@ dependencies:
         commit: 'sha1-d2e351f16c6ca20d17c85e6c992e04bdeb64e87d'
         owner_id: 107880645
         repo_id: 795503506
-    'jdx/mise-action@v5.4.0':
-        ref: 'v5.4.0'
-        commit: 'sha1-3277a0f272901982804abc53abd93520db809be4'
+    'jdx/mise-action@v5.6.0':
+        ref: 'v5.6.0'
+        commit: 'sha1-138657d3802327733c2c415677eb495ff96a46ca'
         owner_id: 216188
         repo_id: 738284564
-    'jdx/mr-boxington-action@v1.7.4':
-        ref: 'v1.7.4'
-        commit: 'sha1-b3ef673bd77c5426927fe8836c6185cdae04c2dd'
+    'jdx/mr-boxington-action@v1.10.0':
+        ref: 'v1.10.0'
+        commit: 'sha1-3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6'
         owner_id: 216188
         repo_id: 1345301886
     'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0':
