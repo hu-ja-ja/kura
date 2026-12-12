@@ -10,14 +10,14 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1"
-bitwarden-api-api = { git = "https://github.com/bitwarden/sdk-internal", rev = "6ab2b29a844f9ac458298d73cdfdeb2dfabe9ef0" }
-bitwarden-core = { git = "https://github.com/bitwarden/sdk-internal", rev = "6ab2b29a844f9ac458298d73cdfdeb2dfabe9ef0" }
-bitwarden-crypto = { git = "https://github.com/bitwarden/sdk-internal", rev = "6ab2b29a844f9ac458298d73cdfdeb2dfabe9ef0" }
-bitwarden-generators = { git = "https://github.com/bitwarden/sdk-internal", rev = "6ab2b29a844f9ac458298d73cdfdeb2dfabe9ef0" }
-bitwarden-pm = { git = "https://github.com/bitwarden/sdk-internal", rev = "6ab2b29a844f9ac458298d73cdfdeb2dfabe9ef0" }
-bitwarden-state = { git = "https://github.com/bitwarden/sdk-internal", rev = "6ab2b29a844f9ac458298d73cdfdeb2dfabe9ef0" }
-bitwarden-sync = { git = "https://github.com/bitwarden/sdk-internal", rev = "6ab2b29a844f9ac458298d73cdfdeb2dfabe9ef0" }
-bitwarden-vault = { git = "https://github.com/bitwarden/sdk-internal", rev = "6ab2b29a844f9ac458298d73cdfdeb2dfabe9ef0" }
+bitwarden-api-api = { git = "https://github.com/bitwarden/sdk-internal", rev = "3bc960095e35f0adfcfe4d24079a9cebe1b10481" }
+bitwarden-core = { git = "https://github.com/bitwarden/sdk-internal", rev = "3bc960095e35f0adfcfe4d24079a9cebe1b10481" }
+bitwarden-crypto = { git = "https://github.com/bitwarden/sdk-internal", rev = "3bc960095e35f0adfcfe4d24079a9cebe1b10481" }
+bitwarden-generators = { git = "https://github.com/bitwarden/sdk-internal", rev = "3bc960095e35f0adfcfe4d24079a9cebe1b10481" }
+bitwarden-pm = { git = "https://github.com/bitwarden/sdk-internal", rev = "3bc960095e35f0adfcfe4d24079a9cebe1b10481" }
+bitwarden-state = { git = "https://github.com/bitwarden/sdk-internal", rev = "3bc960095e35f0adfcfe4d24079a9cebe1b10481" }
+bitwarden-sync = { git = "https://github.com/bitwarden/sdk-internal", rev = "3bc960095e35f0adfcfe4d24079a9cebe1b10481" }
+bitwarden-vault = { git = "https://github.com/bitwarden/sdk-internal", rev = "3bc960095e35f0adfcfe4d24079a9cebe1b10481" }
 # Turns on the operating system proxy for the HTTP clients the SDK builds.
 reqwest = { version = "0.13", default-features = false, features = ["system-proxy"] }
 serde = { version = "1", features = ["derive"] }
